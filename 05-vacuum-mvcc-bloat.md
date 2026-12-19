@@ -1,35 +1,35 @@
-# 시나리오 5: VACUUM과 MVCC, 테이블 블로트 관리
+# Scenario 5: VACUUM, MVCC, and Table Bloat Management
 
-PostgreSQL의 `UPDATE`/`DELETE`는 행을 바로 지우지 않고 **옛 버전(dead tuple)을 남깁니다.** 이 시나리오에서는 행 버전을 직접 눈으로 확인하고, `orders` 테이블에 블로트를 일부러 만든 뒤 `VACUUM`, autovacuum, `VACUUM FULL`, fillfactor/HOT으로 관리하는 과정을 재현합니다. 마지막으로 XID 나이와 FREEZE, XID wraparound의 원리를 정리합니다.
+In PostgreSQL, `UPDATE` and `DELETE` do not remove rows immediately. They **leave old versions behind (dead tuples).** In this scenario we look at row versions directly, deliberately bloat the `orders` table, and manage it with `VACUUM`, autovacuum, `VACUUM FULL`, and fillfactor/HOT. We finish with XID age, FREEZE, and how XID wraparound works.
 
-## 실습 환경
+## Lab Environment
 
-| 항목 | 값 |
+| Item | Value |
 |---|---|
 | PostgreSQL | 17.6 |
-| 실행 방식 | 로컬 Docker로 띄운 Supabase PostgreSQL 컨테이너 |
-| 슈퍼유저 | `supabase_admin` |
-| 실습 사용자 | `postgres` (`orders` 테이블 소유자) |
-| 실습 DB | `lab` |
-| 테이블 | `orders` (200만 행, `orders_pkey`, `idx_orders_customer_id`) |
-| 디스크 여유 | 226 GB (`df -h /var/lib/postgresql/data`) |
+| Setup | Supabase PostgreSQL container running in local Docker |
+| Superuser | `supabase_admin` |
+| Lab user | `postgres` (owner of `orders`) |
+| Lab DB | `lab` |
+| Table | `orders` (2M rows, `orders_pkey`, `idx_orders_customer_id`) |
+| Free disk | 226 GB (`df -h /var/lib/postgresql/data`) |
 
-| 세션 | 접속 | 용도 |
+| Session | Connection | Purpose |
 |---|---|---|
-| **[A]** | `psql -U postgres -d lab` | 기본 작업 세션 |
-| **[B]** | `psql -U postgres -d lab` | 두 번째 세션 (스냅샷, 락 보유) |
-| **[C]** | `psql -U postgres -d lab` | 7번에서만 사용 |
-| **[ADMIN]** | `psql -U supabase_admin -d lab` | `pageinspect`, 확장 설치, 락 모니터링 |
+| **[A]** | `psql -U postgres -d lab` | Main working session |
+| **[B]** | `psql -U postgres -d lab` | Second session (holds snapshot or lock) |
+| **[C]** | `psql -U postgres -d lab` | Used only in step 7 |
+| **[ADMIN]** | `psql -U supabase_admin -d lab` | `pageinspect`, extensions, lock monitoring |
 
-> **psql 팁**
-> - 결과가 화면보다 넓으면 psql이 페이저(`less`)를 띄웁니다. `q`로 빠져나오고, 끄려면 `\pset pager off`. 컬럼이 많으면 `\x`로 세로 출력.
-> - `\set`으로 저장한 변수는 **psql 세션이 끝나면 사라집니다.** 다시 접속하면 다시 정의합니다.
-> - `\set`은 **한 줄만** 받고, 값 안의 작은따옴표는 지워집니다. 값을 작은따옴표로 감싸고 안쪽 작은따옴표는 `''`(두 개)로 씁니다. 큰따옴표는 SQL에서 식별자(컬럼, 테이블 이름)를 뜻하므로 대신 쓸 수 없습니다.
-> - 여러 줄 쿼리를 재사용하려면 `\set` 대신 **뷰**로 만드는 것이 편합니다.
+> **psql tips**
+> - When output is wider than the screen, psql opens a pager (`less`). Press `q` to exit, or turn it off with `\pset pager off`. Use `\x` for vertical output when there are many columns.
+> - Variables saved with `\set` **disappear when the psql session ends.** Define them again after reconnecting.
+> - `\set` takes **one line only**, and single quotes inside the value are stripped. Wrap the value in single quotes and write inner single quotes as `''` (two). Double quotes cannot be used instead, because in SQL they mean an identifier (column or table name).
+> - To reuse a multi-line query, a **view** is easier than `\set`.
 
 ---
 
-## 0. 시작 상태 확인
+## 0. Starting State
 
 **[A]**
 
@@ -44,9 +44,9 @@ Indexes:
     "idx_orders_customer_id" btree (customer_id)
 ```
 
-- 이 시나리오의 UPDATE는 모두 `amount`를 바꿉니다. `amount`가 어떤 인덱스에도(키, `INCLUDE`, 표현식, 부분 인덱스 조건) 들어 있지 않아야 HOT 업데이트가 가능합니다. 확인 완료.
+- Every UPDATE in this scenario changes `amount`. HOT updates are possible only if `amount` is not part of any index (key, `INCLUDE`, expression, or partial index predicate). Confirmed.
 
-자주 쓰는 통계 조회를 변수로 저장합니다.
+Save a frequently used stats query as a variable.
 
 ```sql
 \set stat 'SELECT n_live_tup, n_dead_tup, n_tup_upd, n_tup_hot_upd, n_tup_newpage_upd, last_vacuum, last_autovacuum, vacuum_count, autovacuum_count, pg_size_pretty(pg_relation_size(relid)) AS heap, pg_size_pretty(pg_indexes_size(relid)) AS idx FROM pg_stat_user_tables WHERE relname = ''orders'';'
@@ -60,18 +60,18 @@ Indexes:
     2000000 |          0 |        37 |            12 |                25 | 2026-12-12 02:57:07.936965+00 | 2026-12-12 10:03:33.758299+00 |            1 |                3 | 123 MB | 58 MB
 ```
 
-| 컬럼 | 의미 |
+| Column | Meaning |
 |---|---|
-| `n_live_tup` / `n_dead_tup` | 살아 있는 행 / 죽은 행 수 (추정치) |
-| `n_tup_upd` | 누적 UPDATE 행 수. 롤백한 UPDATE도 포함 |
-| `n_tup_hot_upd` | 그중 HOT 업데이트 |
-| `n_tup_newpage_upd` | 그중 새 버전이 다른 페이지로 간 경우 (PG 16+) |
-| `heap` / `idx` | 테이블 본체 / 인덱스 합계 크기 |
+| `n_live_tup` / `n_dead_tup` | Live / dead rows (estimates) |
+| `n_tup_upd` | Cumulative updated rows, including rolled-back UPDATEs |
+| `n_tup_hot_upd` | Of those, HOT updates |
+| `n_tup_newpage_upd` | Of those, updates whose new version went to another page (PG 16+) |
+| `heap` / `idx` | Table size / total index size |
 
-- `n_tup_upd` 37은 앞 시나리오에서 실습한 UPDATE의 흔적입니다.
-- `last_autovacuum`이 하루 전에 찍혀 있는 것은 시나리오 4의 리스토어로 행이 대량 INSERT되면서 **INSERT 기준 autovacuum**(`autovacuum_vacuum_insert_threshold`, PG 13+)이 돈 것으로 보입니다.
+- `n_tup_upd` 37 is left over from UPDATEs in earlier scenarios.
+- `last_autovacuum` a day earlier is most likely the **insert-triggered autovacuum** (`autovacuum_vacuum_insert_threshold`, PG 13+) after the scenario 4 restore inserted many rows.
 
-autovacuum 설정을 확인합니다.
+Check the autovacuum settings.
 
 ```sql
 SELECT name, setting, unit
@@ -99,24 +99,24 @@ ORDER BY name;
  maintenance_work_mem               | 65536     | kB
 ```
 
-| 설정 | 의미 |
+| Setting | Meaning |
 |---|---|
-| `autovacuum_naptime` 60 s | 1분마다 VACUUM할 테이블을 찾음 |
-| `autovacuum_vacuum_cost_limit` -1 | `vacuum_cost_limit`(기본 200)을 따름 |
-| `autovacuum_vacuum_cost_delay` 2 ms | cost가 한도에 차면 2 ms 쉬어 다른 작업 부담을 줄임 |
-| `autovacuum_freeze_max_age` 2억 | 이 나이를 넘으면 wraparound 방지 VACUUM이 강제로 돔 |
-| `maintenance_work_mem` 64 MB | VACUUM이 쓰는 메모리 |
+| `autovacuum_naptime` 60 s | Looks for tables to vacuum every minute |
+| `autovacuum_vacuum_cost_limit` -1 | Uses `vacuum_cost_limit` (default 200) |
+| `autovacuum_vacuum_cost_delay` 2 ms | Sleeps 2 ms when the cost limit is reached, to reduce load on other work |
+| `autovacuum_freeze_max_age` 200M | Past this age, an anti-wraparound VACUUM is forced |
+| `maintenance_work_mem` 64 MB | Memory used by VACUUM |
 
-> **autovacuum VACUUM 임계값 공식**
+> **Autovacuum VACUUM threshold**
 > ```
-> 임계값 = autovacuum_vacuum_threshold + autovacuum_vacuum_scale_factor × reltuples
->        = 50 + 0.2 × 2,000,000 = 400,050
+> threshold = autovacuum_vacuum_threshold + autovacuum_vacuum_scale_factor × reltuples
+>           = 50 + 0.2 × 2,000,000 = 400,050
 > ```
-> - `reltuples`는 `pg_class`에 저장된 행 수 추정치입니다.
-> - autovacuum은 1분마다 `n_dead_tup > 임계값`인 테이블을 VACUUM합니다.
-> - 비율 위주 공식이라 큰 테이블일수록 늦게 돕니다. 2억 행이면 dead tuple 4천만 개까지 기다립니다.
+> - `reltuples` is the row-count estimate stored in `pg_class`.
+> - Every minute, autovacuum vacuums tables where `n_dead_tup > threshold`.
+> - Because the formula is mostly a ratio, large tables are vacuumed late. A 200M-row table waits for 40M dead tuples.
 
-블로트를 관찰하기 위해 **이 테이블만** autovacuum을 끕니다. (3번에서 dead tuple 100만 개를 만들면 임계값을 넘어 1분 안에 정리되어 버립니다.)
+To observe bloat, turn off autovacuum **for this table only**. (The 1M dead tuples created in step 3 would exceed the threshold and be cleaned within a minute.)
 
 ```sql
 ALTER TABLE orders SET (autovacuum_enabled = false);
@@ -131,13 +131,13 @@ SELECT relname, reloptions FROM pg_class WHERE relname = 'orders';
 
 ---
 
-## 1. MVCC 기초: xmin, xmax, ctid
+## 1. MVCC Basics: xmin, xmax, ctid
 
-| 숨은 컬럼 | 의미 |
+| Hidden column | Meaning |
 |---|---|
-| `xmin` | 이 행 버전을 **만든** 트랜잭션 ID |
-| `xmax` | 이 행 버전을 **지우거나 갱신한** 트랜잭션 ID (0이면 아직 없음) |
-| `ctid` | 행 버전의 물리 위치 `(블록 번호, 블록 안 슬롯 번호)` |
+| `xmin` | Transaction ID that **created** this row version |
+| `xmax` | Transaction ID that **deleted or updated** this row version (0 if none) |
+| `ctid` | Physical location `(block number, slot number in block)` |
 
 **[A]**
 
@@ -152,7 +152,7 @@ FROM orders WHERE order_id = 1;
  130032 |    0 | (9826,93) |        1 | 686.20
 ```
 
-- `(0,1)`이 아닌 것은 앞 시나리오에서 이 행을 이미 갱신했기 때문입니다. 지금 살아 있는 버전은 그때 트랜잭션 130032가 만든 것입니다.
+- It is not `(0,1)` because an earlier scenario already updated this row. The live version was created by transaction 130032 at that time.
 
 ```sql
 BEGIN;
@@ -173,7 +173,7 @@ UPDATE 1
  130738 |    0 | (15729,125) | 687.20
 ```
 
-**[B]** (커밋 전)
+**[B]** (before commit)
 
 ```sql
 SELECT xmin, xmax, ctid, amount FROM orders WHERE order_id = 1;
@@ -185,18 +185,18 @@ SELECT xmin, xmax, ctid, amount FROM orders WHERE order_id = 1;
  130032 | 130738 | (9826,93) | 686.20
 ```
 
-| | [A]가 보는 버전 | [B]가 보는 버전 |
+| | Version seen by [A] | Version seen by [B] |
 |---|---|---|
 | `xmin` | 130738 | 130032 |
 | `xmax` | 0 | **130738** |
 | `ctid` | (15729,125) | (9826,93) |
 | `amount` | 687.20 | 686.20 |
 
-- 같은 행이 **물리적으로 두 버전** 존재하고, 각 세션은 자기 스냅샷에서 보이는 버전을 읽습니다.
-- [B]는 커밋되지 않은 130738의 새 버전을 보지 못하고, 락을 기다리지 않고 옛 버전을 읽습니다. 그래서 읽기와 쓰기가 서로 막지 않습니다.
-- 새 버전이 블록 9826이 아닌 15729(테이블 끝 페이지)로 갔습니다. 9826에 빈 공간이 없어 **HOT이 아니었고**, 두 인덱스 모두에 새 항목이 추가됐습니다.
+- The same row exists **physically as two versions**, and each session reads the version visible in its own snapshot.
+- [B] cannot see the new version from uncommitted 130738 and reads the old version without waiting for a lock. That is why reads and writes don't block each other.
+- The new version went to block 15729 (the last page), not 9826. Block 9826 had no free space, so the update was **not HOT**, and both indexes got a new entry.
 
-**[A]** 롤백
+**[A]** Roll back
 
 ```sql
 ROLLBACK;
@@ -209,16 +209,16 @@ SELECT xmin, xmax, ctid, amount FROM orders WHERE order_id = 1;
  130032 | 130738 | (9826,93) | 686.20
 ```
 
-- 롤백 후에도 옛 버전의 `xmax`에 130738이 **남아 있습니다.**
-- 롤백은 행을 되돌리지 않고 트랜잭션 상태 기록(`pg_xact`)에 "130738 = abort"라고만 적습니다. 읽는 쪽이 `pg_xact`에서 abort를 확인하면 `xmax`를 무시하고, 행 헤더에 `HEAP_XMAX_INVALID` 힌트 비트를 남깁니다. 그래서 롤백은 행 수와 관계없이 즉시 끝납니다.
-- 새 버전 `(15729,125)`는 누구에게도 보이지 않는 dead tuple로 남습니다. **커밋되지 않은 UPDATE도 블로트를 남깁니다.**
-- 프롬프트 `lab=*>`는 트랜잭션 안이라는 표시입니다.
+- After rollback, the old version's `xmax` **still shows 130738.**
+- Rollback does not undo the row. It only records "130738 = aborted" in the transaction status log (`pg_xact`). A reader that finds the abort in `pg_xact` ignores `xmax` and sets the `HEAP_XMAX_INVALID` hint bit in the row header. That is why rollback finishes instantly regardless of row count.
+- The new version `(15729,125)` remains as a dead tuple that nobody can see. **Even an uncommitted UPDATE leaves bloat.**
+- The `lab=*>` prompt means you are inside a transaction.
 
 ---
 
-## 2. pageinspect로 페이지 안 들여다보기
+## 2. Looking Inside a Page with pageinspect
 
-`pageinspect` 함수는 슈퍼유저 전용이므로 **[ADMIN]** 에서 합니다.
+`pageinspect` functions are superuser-only, so this step runs in **[ADMIN]**.
 
 ```sql
 CREATE EXTENSION IF NOT EXISTS pageinspect;
@@ -239,18 +239,18 @@ INSERT INTO mvcc_demo VALUES (1, 'a'), (2, 'b'), (3, 'c');
   3 |        1 | 130774 |      0 | (0,3)  | {HEAP_HASVARWIDTH,HEAP_XMAX_INVALID}
 ```
 
-| `lp_flags` | 의미 |
+| `lp_flags` | Meaning |
 |---|---|
-| 0 | UNUSED: 빈 슬롯, 재사용 가능 |
-| 1 | NORMAL: 행 데이터 있음 |
-| 2 | REDIRECT: HOT 체인 입구, 다른 슬롯을 가리킴 |
-| 3 | DEAD: 데이터는 없고 슬롯만 남음 (인덱스가 아직 가리킴) |
+| 0 | UNUSED: empty slot, reusable |
+| 1 | NORMAL: holds row data |
+| 2 | REDIRECT: entry to a HOT chain, points to another slot |
+| 3 | DEAD: no data, only the slot remains (an index still points to it) |
 
-- 세 행의 `t_xmin`이 같습니다. INSERT 한 문장(트랜잭션 하나)으로 넣었습니다.
-- `HEAP_HASVARWIDTH`: `text` 같은 가변 길이 컬럼이 있음. `HEAP_XMAX_INVALID`: `xmax`가 비어 있음.
-- `HEAP_XMIN_COMMITTED`가 아직 없습니다. 커밋 후 이 행을 **일반 SELECT로 읽은 세션이 없기** 때문입니다. `pageinspect`는 가시성 검사 없이 읽으므로 힌트 비트를 남기지 않습니다. 첫 SELECT가 `pg_xact`를 확인하고 힌트 비트를 기록하며, 그래서 첫 SELECT가 페이지를 dirty로 만들기도 합니다.
+- All three rows have the same `t_xmin`. They were inserted by one INSERT statement (one transaction).
+- `HEAP_HASVARWIDTH`: has a variable-length column such as `text`. `HEAP_XMAX_INVALID`: `xmax` is empty.
+- `HEAP_XMIN_COMMITTED` is missing because **no session has read these rows with a normal SELECT** since the commit. `pageinspect` reads without visibility checks and leaves no hint bits. The first SELECT checks `pg_xact` and records the hint bit, which is why a first SELECT can dirty a page.
 
-UPDATE 1건, DELETE 1건 후:
+After one UPDATE and one DELETE:
 
 ```sql
 UPDATE mvcc_demo SET val = 'b2' WHERE id = 2;
@@ -267,21 +267,21 @@ DELETE FROM mvcc_demo WHERE id = 3;
   4 |        1 | 130796 |      0 | (0,4)  | {HEAP_HASVARWIDTH,HEAP_XMIN_COMMITTED,HEAP_XMAX_INVALID,HEAP_UPDATED,HEAP_ONLY_TUPLE}
 ```
 
-| lp | 상태 | 확인할 점 |
+| lp | State | What to check |
 |---|---|---|
-| 1 | id=1 그대로 | |
-| 2 | id=2 옛 버전 'b' | `t_xmax=130796`, `t_ctid=(0,4)`, `HEAP_HOT_UPDATED` |
-| 3 | id=3 삭제됨 | `t_xmax=130797`, `t_ctid`는 자기 자신, `HEAP_KEYS_UPDATED` |
-| 4 | id=2 새 버전 'b2' | `HEAP_UPDATED`, `HEAP_ONLY_TUPLE` |
+| 1 | id=1 unchanged | |
+| 2 | id=2 old version 'b' | `t_xmax=130796`, `t_ctid=(0,4)`, `HEAP_HOT_UPDATED` |
+| 3 | id=3 deleted | `t_xmax=130797`, `t_ctid` points to itself, `HEAP_KEYS_UPDATED` |
+| 4 | id=2 new version 'b2' | `HEAP_UPDATED`, `HEAP_ONLY_TUPLE` |
 
-- lp 2의 `HEAP_HOT_UPDATED`와 lp 4의 `HEAP_ONLY_TUPLE`이 **HOT 업데이트** 한 쌍입니다. 새 버전이 같은 페이지에 있고 옛 버전의 `t_ctid`가 새 버전을 가리킵니다.
-- 힌트 비트가 생긴 순서: UPDATE와 DELETE가 `WHERE`를 확인하며 lp 1~3에 `HEAP_XMIN_COMMITTED`를 남겼고, DELETE가 읽을 때는 UPDATE(130796)가 커밋된 뒤라 lp 2에 `HEAP_XMAX_COMMITTED`, lp 4에 `HEAP_XMIN_COMMITTED`가 붙었습니다. lp 3에는 DELETE 커밋 후 읽은 세션이 없어 `HEAP_XMAX_COMMITTED`가 없습니다.
-- `HEAP_KEYS_UPDATED`: DELETE는 키가 바뀐 것으로 표시됩니다. `SELECT ... FOR KEY SHARE`(외래 키 검사가 쓰는 락)와 충돌 판단에 씁니다. lp 2의 UPDATE는 키 컬럼을 바꾸지 않아 이 비트가 없습니다.
-- lp 2, 3은 dead tuple이지만 `lp_flags`는 여전히 1이고 데이터도 남아 있습니다.
+- `HEAP_HOT_UPDATED` on lp 2 and `HEAP_ONLY_TUPLE` on lp 4 form a **HOT update** pair. The new version is on the same page, and the old version's `t_ctid` points to it.
+- Order of hint bits: UPDATE and DELETE read lp 1–3 to check `WHERE` and set `HEAP_XMIN_COMMITTED`. When DELETE read the page, UPDATE (130796) had already committed, so lp 2 got `HEAP_XMAX_COMMITTED` and lp 4 got `HEAP_XMIN_COMMITTED`. No session read lp 3 after the DELETE committed, so it has no `HEAP_XMAX_COMMITTED`.
+- `HEAP_KEYS_UPDATED`: a DELETE counts as changing the key. Used to decide conflicts with `SELECT ... FOR KEY SHARE` (the lock used by foreign key checks). lp 2's UPDATE did not change key columns, so it lacks this bit.
+- lp 2 and 3 are dead tuples, but `lp_flags` is still 1 and the data is still there.
 
-### 각 lp의 실제 값과 상태를 함께 보기
+### Seeing each lp's actual values and status together
 
-`t_data`의 바이트를 `tuple_data_split`으로 컬럼별로 나누고, 헤더 정보로 상태를 판정합니다. 여러 줄이라 `\set` 대신 뷰로 만듭니다.
+Split the bytes in `t_data` into columns with `tuple_data_split`, and derive the status from header info. It is multi-line, so use a view instead of `\set`.
 
 ```sql
 CREATE VIEW page_v AS
@@ -317,14 +317,14 @@ SELECT * FROM page_v;
   4 |        1 | 130796 |      0 | (0,4)  | LIVE             |             |  2 | b2
 ```
 
-- lp 2는 UPDATE **전** 버전('b')이고, UPDATE **후** 버전('b2')은 lp 4에 새로 들어갔습니다. lp 3은 원래 있던 id=3이 삭제된 것입니다.
-- 바이트 해석: `int4`는 4바이트 리틀엔디언(`01 00 00 00` = 1). 짧은 `text`는 첫 바이트가 헤더 `(전체 길이 × 2) + 1`이고(`'a'` → `0x05 61`, `'b2'` → `0x07 62 32`) 그 뒤가 문자입니다. 이 뷰의 변환은 작은 값에서만 맞는 실습용입니다.
-- `status`는 헤더만 보고 판정합니다. 롤백한 DELETE도 힌트 비트 전에는 `DELETED`로 보일 수 있으니 `xmax_status`(`committed`/`aborted`/`in progress`)를 함께 봅니다.
-- `t_xmax::text::xid8` 변환은 XID가 한 바퀴도 돌지 않은 환경(epoch 0)에서만 맞습니다.
+- lp 2 is the version **before** the UPDATE ('b'); the version **after** ('b2') went into lp 4. lp 3 is the original id=3, deleted.
+- Decoding bytes: `int4` is 4-byte little-endian (`01 00 00 00` = 1). A short `text` value starts with a 1-byte header `(total length × 2) + 1` (`'a'` → `0x05 61`, `'b2'` → `0x07 62 32`), followed by the characters. The conversion in this view is a lab shortcut that only works for small values.
+- `status` is derived from the header only. A rolled-back DELETE can look `DELETED` before hint bits are set, so check `xmax_status` (`committed`/`aborted`/`in progress`) too.
+- The `t_xmax::text::xid8` cast is only correct while XIDs have not wrapped (epoch 0).
 
-> **트러블슈팅:** 이 쿼리를 `\set`으로 여러 줄 넣었다가 `ERROR: syntax error at or near "%"`가 났습니다. `\set`이 작은따옴표를 지워 `'(0,%s)'`가 `(0,%s)`가 됐기 때문입니다. 변수 이름 오타(`paeg`)로 이전 값이 실행되기도 했습니다. 뷰로 바꿔 해결했습니다.
+> **Troubleshooting:** Entering this query into `\set` across multiple lines produced `ERROR: syntax error at or near "%"`. `\set` stripped the single quotes, so `'(0,%s)'` became `(0,%s)`. A typo in the variable name (`paeg`) also ran the old value. Switching to a view fixed it.
 
-### VACUUM 후
+### After VACUUM
 
 ```sql
 VACUUM (VERBOSE) mvcc_demo;
@@ -358,36 +358,36 @@ INFO:  vacuuming "lab.pg_toast.pg_toast_18193"
   4 |        1 | 130796 |      0 | (0,4)  | {HEAP_HASVARWIDTH,HEAP_XMIN_COMMITTED,HEAP_XMAX_INVALID,HEAP_UPDATED,HEAP_ONLY_TUPLE}
 ```
 
-| lp | VACUUM 전 | VACUUM 후 | 이유 |
+| lp | Before VACUUM | After VACUUM | Why |
 |---|---|---|---|
-| 2 | id=2 옛 버전 | **REDIRECT (2)** | HOT 체인 입구. 인덱스가 있다면 인덱스는 lp 2를 가리키므로, 데이터만 지우고 "lp 4로 가세요" 이정표(4바이트)로 남김 |
-| 3 | 삭제된 id=3 | **UNUSED (0)** | 가리키는 인덱스 항목이 없어 한 번에 회수. 인덱스가 있으면 인덱스 항목을 먼저 지워야 함 |
+| 2 | id=2 old version | **REDIRECT (2)** | Entry to the HOT chain. If there were an index, it would point at lp 2, so only the data is removed and the slot stays as a 4-byte signpost to lp 4 |
+| 3 | deleted id=3 | **UNUSED (0)** | No index entry points to it, so it is reclaimed at once. With an index, the index entry must be removed first |
 
-VERBOSE 해석:
+Reading VERBOSE:
 
-| 줄 | 의미 |
+| Line | Meaning |
 |---|---|
-| `tuples: 2 removed, 2 remain` | lp 2('b'), lp 3('c') 정리 |
-| `index scans: 0` / `index scan not needed` | 인덱스가 없어 인덱스 단계 생략 |
-| `pages: 0 removed` | 테이블 **끝**의 완전히 빈 페이지만 파일에서 잘라냄 |
-| `removable cutoff: 147263, 0 XIDs old` | 이 XID 전에 끝난 트랜잭션의 dead tuple은 모두 제거 가능. 막는 세션 없음 |
-| `new relfrozenxid: 130774`, `frozen: 0` | 행을 얼리지는 않았지만(`vacuum_freeze_min_age` 5천만 미만) "가장 오래된 XID는 130774"라는 기록을 앞당김 |
-| `pg_toast_18193` | `text` 컬럼이 있는 테이블에 붙는 TOAST 테이블도 함께 처리 |
-| `3 full page images` | 체크포인트 후 처음 수정하는 페이지는 페이지 전체를 WAL에 기록 (테이블, FSM, VM 페이지) |
+| `tuples: 2 removed, 2 remain` | lp 2 ('b') and lp 3 ('c') cleaned |
+| `index scans: 0` / `index scan not needed` | No indexes, so the index phase was skipped |
+| `pages: 0 removed` | Only completely empty pages at the **end** of the table are truncated |
+| `removable cutoff: 147263, 0 XIDs old` | Dead tuples from transactions that ended before this XID can be removed. Nothing is blocking |
+| `new relfrozenxid: 130774`, `frozen: 0` | No rows frozen (younger than `vacuum_freeze_min_age` 50M), but the "oldest XID is 130774" record moved forward |
+| `pg_toast_18193` | The TOAST table attached to tables with `text` columns is processed too |
+| `3 full page images` | The first change to a page after a checkpoint logs the whole page to WAL (table, FSM, VM pages) |
 
-- XID가 하룻밤 사이 130797 → 147263으로 약 16,000 늘었습니다. Supabase 컨테이너의 백그라운드 작업이 쓰기 트랜잭션을 쓴 것으로 보입니다.
-- 페이지(파일) 크기는 그대로 8 KB입니다. VACUUM은 공간을 **재사용 가능**하게 만들 뿐입니다.
+- XID went from 130797 to 147263 overnight, about 16,000. Background jobs in the Supabase container appear to be using write transactions.
+- The page (file) size is still 8 KB. VACUUM only makes space **reusable**.
 
-정리:
+Cleanup:
 
 ```sql
-DROP VIEW IF EXISTS page_v;   -- 뷰가 'mvcc_demo'::regclass로 테이블을 참조하므로 먼저 삭제
+DROP VIEW IF EXISTS page_v;   -- the view references the table via 'mvcc_demo'::regclass, so drop it first
 DROP TABLE mvcc_demo;
 ```
 
 ---
 
-## 3. orders에 블로트 만들기
+## 3. Bloating orders
 
 **[ADMIN]**
 
@@ -396,7 +396,7 @@ CREATE EXTENSION IF NOT EXISTS pgstattuple;
 GRANT pg_stat_scan_tables TO postgres;
 ```
 
-**[A]** 블로트 전 측정 (1번 실습 직후)
+**[A]** Before bloat (right after step 1)
 
 ```sql
 :stat
@@ -408,7 +408,7 @@ GRANT pg_stat_scan_tables TO postgres;
     2000000 |          1 |        38 |            12 |                26 | ... | 123 MB | 58 MB
 ```
 
-- `n_tup_upd` 37 → 38, `n_tup_newpage_upd` 25 → 26, `n_dead_tup` 0 → 1: 1번에서 롤백한 UPDATE 한 건의 흔적입니다.
+- `n_tup_upd` 37 → 38, `n_tup_newpage_upd` 25 → 26, `n_dead_tup` 0 → 1: traces of the single rolled-back UPDATE from step 1.
 
 ```sql
 SELECT pg_size_pretty(table_len)            AS table_len,
@@ -432,12 +432,12 @@ SELECT * FROM pgstatindex('orders_pkey');
        4 |          2 |   44941312 |           412 |             20 |       5465 |           0 |             0 |            90.08 |                  0
 ```
 
-- `dead_tuple_count` 1: 추정치인 `n_dead_tup`과 실제 값(`pgstattuple`은 테이블을 전부 읽어서 셈)이 일치합니다.
-- `free_pct` 0.3%는 **테이블 전체** 기준입니다. 약 15,700페이지의 빈 공간을 합쳐 407 kB, 페이지당 평균 약 26바이트로 사실상 모든 페이지가 꽉 차 있습니다.
-- DELETE나 UPDATE를 해도 `free_pct`는 바로 늘지 않습니다. 옛 버전은 dead tuple로 남아 `dead_pct`가 오르고, **정리된 뒤에야** `free_pct`가 늘어납니다.
-- PK 인덱스: `tree_level` 2(루트 → 내부 → 리프 3단계), 리프 5,465페이지, `avg_leaf_density` 90%(B-tree 기본 fillfactor 90, 순차 증가 키라 정확히 90%씩 채움), `leaf_fragmentation` 0(리프가 물리적으로도 키 순서).
+- `dead_tuple_count` 1: the `n_dead_tup` estimate matches the real value (`pgstattuple` reads the whole table and counts).
+- `free_pct` 0.3% is for the **whole table**. Free space across about 15,700 pages adds up to 407 kB, about 26 bytes per page, so practically every page is full.
+- DELETE or UPDATE does not raise `free_pct` right away. Old versions remain as dead tuples and raise `dead_pct`; `free_pct` rises only **after they are cleaned up**.
+- PK index: `tree_level` 2 (root → internal → leaf, 3 levels), 5,465 leaf pages, `avg_leaf_density` 90% (B-tree default fillfactor 90; an ever-increasing key fills each leaf to exactly 90%), `leaf_fragmentation` 0 (leaves are physically in key order).
 
-블로트 전 Seq Scan 블록 수:
+Seq Scan block count before bloat:
 
 ```sql
 EXPLAIN (ANALYZE, BUFFERS)
@@ -458,11 +458,11 @@ SELECT count(*) FROM orders WHERE amount + 0 < 0;
  Execution Time: 103.755 ms
 ```
 
-- `amount`는 0~1000 사이라 결과는 0건입니다. 결과가 아니라 **테이블 전체를 읽은 블록 수**를 재려는 쿼리입니다. `+ 0`은 컬럼을 가공해 인덱스를 못 쓰게 해서 반드시 Seq Scan이 되게 합니다.
-- 블록 합계 64 + 15,666 = **15,730** (원래 15,729 + 1번에서 쓰인 블록 15729).
-- 대부분 `read`인 이유: 큰 테이블의 Seq Scan은 shared buffers 대신 256 KB 링 버퍼를 돌려 씁니다. 직전의 `pgstattuple`도 같은 방식이라 페이지가 캐시에 남지 않았습니다. 123 MB를 21 ms(약 5.8 GB/s)에 읽었으므로 실제로는 OS 페이지 캐시에서 온 것입니다. 비교는 hit/read 비율이 아니라 **합계 블록 수**로 합니다.
+- `amount` is between 0 and 1000, so the result is 0 rows. The point is to measure **blocks read for a full table scan**, not the result. `+ 0` transforms the column so no index can be used, forcing a Seq Scan.
+- Total blocks 64 + 15,666 = **15,730** (original 15,729 + block 15729 written in step 1).
+- Why mostly `read`: a Seq Scan on a large table cycles through a 256 KB ring buffer instead of using all of shared buffers. The `pgstattuple` call just before used the same strategy, so pages were not left in the cache. Reading 123 MB in 21 ms (about 5.8 GB/s) means it actually came from the OS page cache. Compare **total blocks**, not the hit/read ratio.
 
-**절반(100만 행) 갱신:**
+**Update half the rows (1M):**
 
 ```sql
 UPDATE orders SET amount = amount + 1 WHERE order_id % 2 = 0;
@@ -495,47 +495,47 @@ SELECT pg_stat_force_next_flush();
  Execution Time: 208.558 ms
 ```
 
-**테이블**
+**Table**
 
-| 항목 | 전 | 후 | 이유 |
+| Item | Before | After | Why |
 |---|---|---|---|
-| heap | 123 MB | **184 MB** | 빈 공간이 없어 새 버전 100만 개가 테이블 끝에 붙음 |
-| `n_tup_newpage_upd` 증가 | | 999,040 | 거의 전부 다른 페이지로 감 |
-| `n_tup_hot_upd` 증가 | | 960 | 남아 있던 약간의 빈 공간(407 kB)만큼만 HOT |
-| `dead_pct` | 0.0 | **31.1** | 184 MB 중 약 3분의 1이 dead tuple |
-| `free_pct` | 0.3 | **0.3** | dead tuple 자리는 VACUUM 전까지 빈 공간이 아님 |
+| heap | 123 MB | **184 MB** | No free space, so 1M new versions were appended at the end |
+| `n_tup_newpage_upd` increase | | 999,040 | Almost all went to other pages |
+| `n_tup_hot_upd` increase | | 960 | HOT only as far as the little remaining free space (407 kB) allowed |
+| `dead_pct` | 0.0 | **31.1** | About a third of 184 MB is dead tuples |
+| `free_pct` | 0.3 | **0.3** | Dead tuple space is not free space until VACUUM |
 
-**인덱스: 테이블보다 더 부풀었습니다**
+**Indexes: bloated more than the table**
 
-| 항목 | 전 | 후 |
+| Item | Before | After |
 |---|---|---|
-| idx 합계 | 58 MB | **116 MB** |
-| PK `index_size` | 약 43 MB | 약 86 MB |
+| Total idx | 58 MB | **116 MB** |
+| PK `index_size` | about 43 MB | about 86 MB |
 | `leaf_pages` | 5,465 | 10,929 |
 | `avg_leaf_density` | 90.08% | **66.39%** |
 | `leaf_fragmentation` | 0 | **50** |
 
-- HOT이 아니라서 새 버전마다 **모든 인덱스**에 새 항목이 들어갔습니다.
-- 짝수 `order_id`의 새 항목이 90% 찬 리프 **중간**에 끼어들어야 해서 거의 모든 리프가 반으로 쪼개졌습니다(page split). 쪼개진 두 페이지가 절반씩만 차 밀도가 66%가 됐고, 새 페이지는 파일 끝에 붙지만 키 순서로는 중간이라 단편화가 50%가 됐습니다.
-- `idx_orders_customer_id`도 약 13 MB → 26 MB로 2배. `customer_id`는 바뀌지 않았지만 새 `ctid`를 가리키는 항목이 하나씩 더 생겼습니다.
+- Not HOT, so each new version added a new entry to **every index**.
+- New entries for even `order_id`s had to be inserted into the **middle** of 90%-full leaves, so nearly every leaf split in half (page split). Each split left two half-full pages, dropping density to 66%, and new pages are appended at the end of the file but belong in the middle by key order, giving 50% fragmentation.
+- `idx_orders_customer_id` also doubled, about 13 MB → 26 MB. `customer_id` did not change, but each row got an extra entry pointing to the new `ctid`.
 
-**Seq Scan: 블록 1.5배, 시간 2배**
+**Seq Scan: 1.5× blocks, 2× time**
 
-| 항목 | 전 | 후 |
+| Item | Before | After |
 |---|---|---|
-| 블록 합계 | 15,730 | **23,588** |
+| Total blocks | 15,730 | **23,588** |
 | Execution Time | 104 ms | **209 ms** |
-| `dirtied` / `written` | 없음 | **15,259 / 13,687** |
+| `dirtied` / `written` | none | **15,259 / 13,687** |
 
-- 결과 행 수는 같아도 dead tuple까지 모두 읽어야 합니다.
-- **SELECT가 페이지를 수정하고 디스크에 썼습니다.** 원인은 두 가지입니다.
-  1. **힌트 비트:** UPDATE 커밋 후 처음 읽는 쿼리가 옛 버전에 `HEAP_XMAX_COMMITTED`, 새 버전에 `HEAP_XMIN_COMMITTED`를 기록합니다.
-  2. **page pruning:** 거의 꽉 찬 페이지를 읽을 때, 정리 가능한 dead tuple이 있으면 그 자리에서 데이터를 지우고 슬롯을 DEAD(3)로 남깁니다. (4번의 `0 removed`로 확인)
-- dirty 페이지 수(15,259)가 원래 페이지 수(15,730)와 거의 같은 것도 이 때문입니다. 링 버퍼를 다시 쓰기 전에 dirty 페이지를 먼저 디스크에 내려야 해서 `write=118 ms`가 추가됐습니다.
+- Same result rows, but dead tuples must be read too.
+- **The SELECT modified pages and wrote them to disk.** Two causes:
+  1. **Hint bits:** the first query after the UPDATE commit sets `HEAP_XMAX_COMMITTED` on old versions and `HEAP_XMIN_COMMITTED` on new versions.
+  2. **Page pruning:** when reading a nearly full page that has removable dead tuples, PostgreSQL removes their data on the spot and leaves the slots as DEAD (3). (Confirmed by step 4's `0 removed`.)
+- This is also why the dirtied page count (15,259) is close to the original page count (15,730). Dirty pages had to be flushed before the ring buffer could reuse them, adding `write=118 ms`.
 
 ---
 
-## 4. VACUUM: 공간 재사용
+## 4. VACUUM: Reusing Space
 
 ```sql
 VACUUM (VERBOSE) orders;
@@ -558,19 +558,19 @@ WAL usage: 54125 records, 2 full page images, 10419227 bytes
 system usage: CPU: user: 0.42 s, system: 0.28 s, elapsed: 0.83 s
 ```
 
-**`0 removed`인데 `999041 dead item identifiers removed`인 이유**
+**Why `0 removed` but `999041 dead item identifiers removed`**
 
-- dead tuple의 **데이터는 VACUUM 전에 이미 page pruning으로 치워져 있었습니다.** 3번의 EXPLAIN Seq Scan이 꽉 찬 원래 페이지 15,730개를 읽으면서 정리하고 슬롯만 DEAD(3)로 남겼습니다.
-- DEAD 슬롯은 인덱스가 가리키고 있어 바로 회수할 수 없습니다. VACUUM이 한 일은 "인덱스 항목 삭제 → DEAD 슬롯을 UNUSED로"였습니다.
-- 1,000,001 − 960(HOT 옛 버전, REDIRECT로 정리되고 인덱스 항목이 없음) = **999,041**. 정확히 맞습니다.
+- The dead tuple **data had already been cleared by page pruning before VACUUM.** Step 3's EXPLAIN Seq Scan read the 15,730 full original pages, pruned them, and left only DEAD (3) slots.
+- DEAD slots cannot be reclaimed while indexes point to them. VACUUM's job was "delete index entries → turn DEAD slots into UNUSED".
+- 1,000,001 − 960 (HOT old versions, cleaned to REDIRECT, no index entries) = **999,041**. Exact match.
 
-| 줄 | 의미 |
+| Line | Meaning |
 |---|---|
-| `index scan needed: 15730 pages (66.69%)` | DEAD 슬롯은 원래 페이지에만 있음. 끝에 붙은 7,858페이지는 살아 있는 새 버전뿐 |
-| `index scans: 1` | 지울 항목 목록이 `maintenance_work_mem`에 한 번에 들어가 인덱스를 한 번만 훑음 (PG 17은 이 목록을 매우 작게 저장) |
-| `launched 1 parallel vacuum worker` | 인덱스 2개를 리더와 워커가 나눠 정리 |
-| `0 newly deleted` | 인덱스 항목은 지웠지만 페이지는 반납하지 않음. B-tree 페이지는 완전히 비어야 삭제 가능 |
-| `pages: 0 removed` | 테이블 끝에 살아 있는 행이 있어 파일도 그대로 |
+| `index scan needed: 15730 pages (66.69%)` | DEAD slots are only in the original pages. The 7,858 appended pages hold only live new versions |
+| `index scans: 1` | The list of entries to delete fit in `maintenance_work_mem` at once, so each index was scanned once (PG 17 stores this list very compactly) |
+| `launched 1 parallel vacuum worker` | The leader and one worker split the 2 indexes |
+| `0 newly deleted` | Index entries were deleted but no pages were released. A B-tree page can be deleted only when completely empty |
+| `pages: 0 removed` | Live rows at the end of the table, so the file stays the same |
 
 ```sql
 SELECT pg_stat_force_next_flush();
@@ -596,10 +596,10 @@ SELECT * FROM pgstatindex('orders_pkey');
  ... |   89866240 | ... |      10929 | ... |            45.19 |                 50
 ```
 
-- `dead_pct` 31.1%가 거의 그대로 `free_pct` 31.4%로 옮겨 갔습니다. 파일 크기는 같고, 공간이 "죽은 행"에서 "재사용 가능한 빈 공간"으로 바뀌었습니다. VACUUM이 이 공간을 FSM에 기록해 다음 INSERT/UPDATE가 재사용합니다.
-- PK 인덱스 밀도 66.39% → 45.19%: VACUUM 전 항목 300만 개 중 옛 버전을 가리키던 100만 개(**3분의 1**)가 빠져 66.39 × 2/3 ≈ 44%. 항목 수는 처음과 같은 200만인데 크기는 2배인 **인덱스 블로트**입니다. 줄이려면 `VACUUM FULL`이나 `REINDEX`가 필요합니다.
+- `dead_pct` 31.1% moved almost exactly into `free_pct` 31.4%. The file size is the same; the space changed from "dead rows" to "reusable free space". VACUUM records it in the FSM so the next INSERT/UPDATE reuses it.
+- PK index density 66.39% → 45.19%: of the 3M entries before VACUUM, the 1M pointing to old versions (**one third**) were removed, so 66.39 × 2/3 ≈ 44%. Same 2M entries as at the start, but twice the size: **index bloat**. Shrinking it needs `VACUUM FULL` or `REINDEX`.
 
-**나머지 절반 갱신 (재사용 확인):**
+**Update the other half (confirm reuse):**
 
 ```sql
 UPDATE orders SET amount = amount + 1 WHERE order_id % 2 = 1;
@@ -613,33 +613,33 @@ SELECT pg_stat_force_next_flush();
     2000000 |    1000000 |   2000038 |        616718 |           1383320 | ... | 184 MB | 116 MB
 ```
 
-| 항목 | 증가분 |
+| Item | Increase |
 |---|---|
 | heap / idx | **0 / 0** |
-| `n_tup_hot_upd` | 615,746 (약 62%) |
-| `n_tup_newpage_upd` | 384,254 (약 38%) |
+| `n_tup_hot_upd` | 615,746 (about 62%) |
+| `n_tup_newpage_upd` | 384,254 (about 38%) |
 
-- 첫 UPDATE는 테이블 61 MB, 인덱스 58 MB를 키웠는데, 같은 양의 이번 UPDATE는 **아무것도 키우지 않았습니다.** **VACUUM이 제때 돌면 테이블은 더 커지지 않습니다.**
-- 인덱스도 non-HOT 38만 건의 새 항목이 밀도 45%로 비어 있던 리프에 들어가 분할이 없었습니다.
-- HOT이 약 100%가 아니라 62%인 이유(추정): 원래 페이지마다 VACUUM이 비운 공간(짝수 옛 버전 약 63개분)과 이번에 필요한 공간(홀수 새 버전 약 63개분)이 **거의 같아** 마지막 한두 개가 넘칩니다. 넘친 새 버전은 FSM이 찾아 준 **뒤쪽 원래 페이지**의 공간을 먼저 쓰고, 그 페이지는 자기 차례에 더 많이 넘치는 연쇄가 생깁니다. 전체 공간은 충분해 테이블은 늘지 않았지만 페이지 단위로는 여유가 없었습니다.
+- The first UPDATE grew the table by 61 MB and the indexes by 58 MB; the same-sized UPDATE this time **grew nothing.** **If VACUUM runs in time, the table stops growing.**
+- The 384K new index entries from non-HOT updates went into leaves left 45% full, so there were no splits.
+- Why 62% HOT instead of about 100% (likely cause): the space VACUUM freed in each original page (about 63 old even versions) is **almost exactly** the space needed this time (about 63 new odd versions), so the last one or two overflow. An overflowing version goes to space the FSM finds, usually in a **later original page**, which then overflows even more when its turn comes. The overflow cascades. Total free space was enough, so the table did not grow, but there was no slack per page.
 
 ```sql
-VACUUM orders;   -- 다음 단계를 위해 정리
+VACUUM orders;   -- clean up for the next step
 ```
 
 ---
 
-## 5. 오래 열린 트랜잭션이 VACUUM을 막는 상황
+## 5. A Long-Open Transaction Blocking VACUUM
 
-**[B]** 스냅샷을 잡은 채 트랜잭션을 열어 둡니다.
+**[B]** Open a transaction holding a snapshot.
 
 ```sql
 BEGIN ISOLATION LEVEL REPEATABLE READ;
 SELECT count(*) FROM orders WHERE order_id < 10;
--- COMMIT 하지 않고 둠
+-- leave it without COMMIT
 ```
 
-> `READ COMMITTED`는 문장이 끝나면 스냅샷을 놓으므로 `REPEATABLE READ`로 재현합니다. 운영에서는 애플리케이션이 트랜잭션을 연 채 방치한 `idle in transaction` 세션이 흔한 원인입니다.
+> `READ COMMITTED` releases its snapshot when each statement ends, so we use `REPEATABLE READ`. In production the usual culprit is an `idle in transaction` session that an application left open.
 
 **[A]**
 
@@ -661,16 +661,16 @@ index scan not needed: 0 pages from table (0.00% of total) had 0 dead item ident
 ...
 ```
 
-| 줄 | 의미 |
+| Line | Meaning |
 |---|---|
-| `0 removed`, `200000 are dead but not yet removable` | 방금 만든 dead tuple 20만 개를 하나도 못 지움 |
-| `removable cutoff: 147843, 3 XIDs old` | 기준선이 [B]의 스냅샷에 묶여 있음. [B]를 오래 열어 둘수록 커짐 |
-| `index scans: 0`, `parallel vacuum worker for index cleanup` | 지울 게 없어 인덱스 통계 갱신만 함 |
-| `11957 scanned (50.68%)` | 직전 VACUUM 이후 바뀌지 않은 페이지는 visibility map을 보고 건너뜀 |
-| `2282352 remain` | 살아 있는 200만 + 못 지운 20만 + 건너뛴 페이지 추정분. 딱 떨어지지 않음 |
-| `23592 remain` | 23,588 → 23,592로 4페이지만 증가. 20만 행이 거의 기존 빈 공간에 들어감 |
+| `0 removed`, `200000 are dead but not yet removable` | None of the 200K new dead tuples could be removed |
+| `removable cutoff: 147843, 3 XIDs old` | The cutoff is pinned to [B]'s snapshot. It grows the longer [B] stays open |
+| `index scans: 0`, `parallel vacuum worker for index cleanup` | Nothing to delete, only index statistics updated |
+| `11957 scanned (50.68%)` | Pages unchanged since the last VACUUM were skipped using the visibility map |
+| `2282352 remain` | 2M live + 200K unremovable + an estimate for skipped pages. Not an exact number |
+| `23592 remain` | Up only 4 pages from 23,588. Most of the 200K rows went into existing free space |
 
-**범인 찾기:**
+**Finding the culprit:**
 
 ```sql
 SELECT pid, usename, state,
@@ -689,13 +689,13 @@ ORDER BY age(backend_xmin) DESC;
  37769 | postgres | active              |             |       147855 |        0 | 00:00:00        | SELECT pid, usename, state, ...
 ```
 
-- pid 39347이 [B]입니다. `backend_xmin` 147843이 VACUUM의 `removable cutoff`와 같습니다.
-- `backend_xid`가 비어 있습니다. **읽기만 하는 세션도 스냅샷만으로 VACUUM을 막습니다.**
-- `xmin_age`가 1분 사이 3 → 12. 백그라운드 작업이 XID를 쓰고 있습니다.
-- `last_query`는 지금 실행 중이 아니라 **마지막으로 실행한** 쿼리입니다.
-- pid 37769는 조회 중인 [A] 자신입니다.
+- pid 39347 is [B]. Its `backend_xmin` 147843 equals VACUUM's `removable cutoff`.
+- `backend_xid` is empty. **A read-only session can block VACUUM with its snapshot alone.**
+- `xmin_age` went from 3 to 12 in a minute. Background jobs are consuming XIDs.
+- `last_query` is the **last executed** query, not one running now.
+- pid 37769 is [A] itself, running this query.
 
-xmin을 붙잡는 다른 원인:
+Other things that hold xmin back:
 
 ```sql
 SELECT slot_name, xmin, catalog_xmin FROM pg_replication_slots;
@@ -712,14 +712,14 @@ SELECT gid, prepared, owner FROM pg_prepared_xacts;
 (0 rows)
 ```
 
-| 확인 대상 | 원인이 될 때 |
+| Check | When it is the cause |
 |---|---|
-| `pg_stat_activity` | 오래 열린 트랜잭션 (`idle in transaction`) |
-| `pg_replication_slots` | 소비자가 멈춘 복제 슬롯. 세션 종료로 안 풀리고 슬롯을 지워야 함 (시나리오 6) |
-| `pg_prepared_xacts` | 끝내지 않은 2PC 트랜잭션. 재시작 후에도 남고 세션 목록에 안 보임 |
-| (스탠바이) | `hot_standby_feedback = on`일 때 스탠바이의 오래된 쿼리 |
+| `pg_stat_activity` | Long-open transaction (`idle in transaction`) |
+| `pg_replication_slots` | A slot whose consumer stopped. Not released by killing sessions; the slot must be dropped (scenario 6) |
+| `pg_prepared_xacts` | Unfinished 2PC transactions. Survive restarts and don't appear in the session list |
+| (standby) | Old queries on a standby with `hot_standby_feedback = on` |
 
-**해결:**
+**Fix:**
 
 ```sql
 SELECT pg_terminate_backend(39347);
@@ -731,10 +731,10 @@ SELECT pg_terminate_backend(39347);
  t
 ```
 
-- 같은 롤의 세션이라 슈퍼유저 없이 종료할 수 있습니다. 다른 롤은 슈퍼유저나 `pg_signal_backend` 롤이 필요합니다.
-- `pg_cancel_backend`는 실행 중인 **쿼리만** 취소합니다. `idle in transaction`에는 취소할 쿼리가 없어 효과가 없으므로 세션을 끊는 `pg_terminate_backend`를 씁니다. 끊긴 세션의 트랜잭션은 롤백됩니다.
+- Same role, so no superuser needed. Other roles need superuser or the `pg_signal_backend` role.
+- `pg_cancel_backend` cancels only the **running query**. An `idle in transaction` session has nothing to cancel, so use `pg_terminate_backend` to end the session. Its transaction is rolled back.
 
-[B] 화면:
+[B] screen:
 
 ```
 lab=*> commit;
@@ -745,10 +745,10 @@ server closed the connection unexpectedly
 The connection to the server was lost. Attempting reset: Succeeded.
 ```
 
-- 클라이언트는 **다음 요청을 보낼 때** 연결이 끊긴 것을 압니다. 서버가 죽은 것이 아닙니다.
-- `COMMIT`은 실행되지 않았고 트랜잭션은 이미 롤백됐습니다. psql이 자동으로 새 세션(새 pid)에 다시 접속했습니다. 커넥션 풀도 끊긴 연결을 다음에 쓰는 순간 에러가 납니다.
+- The client learns the connection is gone **only when it sends the next request.** The server did not crash.
+- `COMMIT` did not run; the transaction was already rolled back. psql automatically reconnected with a new session (new pid). Connection pools likewise error the next time a dead connection is used.
 
-**[A]** 다시 VACUUM
+**[A]** VACUUM again
 
 ```sql
 VACUUM (VERBOSE) orders;
@@ -766,15 +766,15 @@ index "idx_orders_customer_id": pages: 3891 in total, 0 newly deleted, 0 current
 system usage: CPU: user: 0.18 s, system: 0.15 s, elapsed: 0.39 s
 ```
 
-- 이번에는 `200000 removed`: UPDATE 후 Seq Scan이 없어 page pruning이 미리 정리하지 않았고 VACUUM이 직접 지웠습니다. 4번의 `0 removed`가 Seq Scan 때문이었다는 확인입니다.
-- 200,000 − 199,320 = **680**: HOT 옛 버전 수(REDIRECT로 정리, 인덱스 정리 대상 아님). 이번 UPDATE는 99.7%가 non-HOT이었습니다.
-- dead tuple이 있는 페이지 **7,858개** = 3번에서 테이블 끝에 붙은 페이지 수. `% 10 = 0`은 모두 짝수 행이고, 짝수 행의 최신 버전은 그 꽉 찬 끝 페이지들에 있어 HOT이 불가능했습니다.
+- This time `200000 removed`: no Seq Scan ran after the UPDATE, so page pruning had not cleaned up first and VACUUM removed the data itself. Confirms that step 4's `0 removed` was due to the Seq Scan.
+- 200,000 − 199,320 = **680**: HOT old versions (cleaned to REDIRECT, not part of index cleanup). This UPDATE was 99.7% non-HOT.
+- **7,858** pages with dead tuples = the pages appended in step 3. `% 10 = 0` rows are all even, and the latest even versions lived in those full end pages, so HOT was impossible.
 
-> **예방 설정:** `idle_in_transaction_session_timeout`을 설정하면 트랜잭션을 연 채 놀고 있는 세션을 서버가 자동으로 끊습니다. 예: `ALTER DATABASE lab SET idle_in_transaction_session_timeout = '5min';` (이번 실습에서는 생략)
+> **Prevention:** `idle_in_transaction_session_timeout` makes the server end sessions that sit idle inside a transaction. Example: `ALTER DATABASE lab SET idle_in_transaction_session_timeout = '5min';` (skipped in this lab)
 
 ---
 
-## 6. autovacuum 임계값과 테이블 단위 튜닝
+## 6. Autovacuum Threshold and Per-Table Tuning
 
 ```sql
 SELECT s.relname,
@@ -796,17 +796,17 @@ WHERE s.relname = 'orders';
  orders  |          0 |   2287116 |         457473.2 | {autovacuum_enabled=false} | 2026-12-12 10:03:33.758299+00
 ```
 
-- 임계값이 400,050이 아니라 **457,473**: `reltuples`가 실제(200만)보다 큰 2,287,116이기 때문입니다.
-- 직전 VACUUM이 페이지의 50.68%만 읽고 나머지는 visibility map으로 건너뛰었습니다. 읽은 페이지는 새 버전이 몰린 페이지라 행 밀도가 높았고, 그 밀도로 전체를 추정해 부풀었습니다. 다음 ANALYZE나 전체를 읽는 VACUUM이 바로잡습니다.
+- The threshold is **457,473**, not 400,050, because `reltuples` is 2,287,116, larger than the real 2M.
+- The last VACUUM read only 50.68% of pages and skipped the rest via the visibility map. The pages it read were dense with new versions, and extrapolating from that density inflated the estimate. The next ANALYZE or full-table VACUUM corrects it.
 
-이 테이블만 autovacuum을 켜고 scale factor를 1%로 낮춥니다.
+Turn autovacuum back on for this table only, and lower the scale factor to 1%.
 
 ```sql
 ALTER TABLE orders SET (autovacuum_enabled = true,
                         autovacuum_vacuum_scale_factor = 0.01);
 ```
 
-새 임계값 = 50 + 0.01 × 2,287,116 ≈ **22,921** (위 계산 쿼리는 전역 설정만 보므로 직접 계산).
+New threshold = 50 + 0.01 × 2,287,116 ≈ **22,921** (calculate it yourself; the query above only uses global settings).
 
 ```sql
 UPDATE orders SET amount = amount + 1 WHERE order_id % 40 = 0;
@@ -814,7 +814,7 @@ SELECT pg_stat_force_next_flush();
 :stat
 ```
 
-**[B]** 진행 상황 관찰 (빨리 끝나 못 볼 수도 있음):
+**[B]** Watch progress (it may finish too fast to see):
 
 ```sql
 SELECT pid, relid::regclass, phase, heap_blks_total, heap_blks_scanned, heap_blks_vacuumed,
@@ -823,7 +823,7 @@ FROM pg_stat_progress_vacuum
 \watch 2
 ```
 
-약 1분 후 **[A]**:
+About a minute later, **[A]**:
 
 ```
  n_live_tup | n_dead_tup | n_tup_upd | n_tup_hot_upd | n_tup_newpage_upd |          last_vacuum          |        last_autovacuum        | vacuum_count | autovacuum_count |  heap  |  idx
@@ -831,20 +831,20 @@ FROM pg_stat_progress_vacuum
     2121985 |          0 |   2250038 |        617763 |           1632275 | 2026-12-13 10:46:46.166034+00 | 2026-12-14 01:20:34.872383+00 |            5 |                4 | 184 MB | 116 MB
 ```
 
-- `last_autovacuum` UTC 01:20:34 = 시드니 12:20:34, `autovacuum_count` 3 → 4. UPDATE 후 1분 안에 돌았습니다.
-- `vacuum_count` 5: 4번에서 2번, 5번에서 3번 직접 실행한 VACUUM.
-- heap/idx 그대로: 5번 VACUUM이 비운 공간에 새 버전이 들어갔습니다.
-- 증가분: upd 50,000 = hot 365 + newpage 49,635. `% 40 = 0`도 짝수 행이라 5번과 같은 이유로 HOT이 거의 없었습니다.
-- **기본값(임계값 약 45만)이었다면** dead tuple 5만 개로는 autovacuum이 돌지 않았습니다.
+- `last_autovacuum` 01:20:34 UTC = 12:20:34 Sydney, `autovacuum_count` 3 → 4. It ran within a minute of the UPDATE.
+- `vacuum_count` 5: 2 manual VACUUMs in step 4 and 3 in step 5.
+- heap/idx unchanged: new versions went into space freed by step 5's VACUUM.
+- Increase: upd 50,000 = hot 365 + newpage 49,635. `% 40 = 0` rows are even too, so for the same reason as step 5 there was almost no HOT.
+- **With the default (threshold about 450K)**, 50K dead tuples would not have triggered autovacuum.
 
-> **운영 팁**
-> - 쓰기가 많은 큰 테이블은 `autovacuum_vacuum_scale_factor`를 0.01~0.05로 낮추는 것이 일반적입니다.
-> - autovacuum이 너무 느리면 `autovacuum_vacuum_cost_limit`을 올립니다.
-> - PG 17부터 VACUUM이 dead tuple ID를 저장하는 구조가 바뀌어 메모리를 훨씬 적게 쓰고, `maintenance_work_mem`의 1 GB 제한도 없어졌습니다.
+> **Ops tips**
+> - For large, write-heavy tables, lowering `autovacuum_vacuum_scale_factor` to 0.01–0.05 is common.
+> - If autovacuum is too slow, raise `autovacuum_vacuum_cost_limit`.
+> - From PG 17, VACUUM stores dead tuple IDs in a new structure that uses much less memory, and the 1 GB cap on `maintenance_work_mem` for this purpose is gone.
 
 ---
 
-## 7. VACUUM FULL: 공간 회수와 락
+## 7. VACUUM FULL: Reclaiming Space and Locks
 
 ```sql
 SELECT pg_relation_filenode('orders') AS filenode,
@@ -857,11 +857,11 @@ SELECT pg_relation_filenode('orders') AS filenode,
     18103 | base/18055/18103
 ```
 
-- `filepath`는 데이터 디렉터리 기준 경로이고, `18055`는 `lab` DB의 OID입니다.
-- 지금은 `filenode`가 테이블 OID와 같은 18103입니다. 한 번도 파일을 새로 쓰지 않았기 때문입니다. TOAST 테이블 이름 `pg_toast_18103`은 원래 테이블의 **OID**를 따릅니다.
-- 컨테이너에서 `ls -l /var/lib/postgresql/data/base/18055/18103*`로 본체, `_fsm`(빈 공간 맵), `_vm`(visibility map) 파일을 볼 수 있습니다.
+- `filepath` is relative to the data directory; `18055` is the OID of the `lab` DB.
+- `filenode` currently equals the table OID, 18103, because the file has never been rewritten. The TOAST table name `pg_toast_18103` follows the original table's **OID**.
+- In the container, `ls -l /var/lib/postgresql/data/base/18055/18103*` shows the main file, `_fsm` (free space map), and `_vm` (visibility map).
 
-**락 줄서기 재현:**
+**Reproducing the lock queue:**
 
 ```sql
 -- [B]
@@ -869,10 +869,10 @@ BEGIN;
 SELECT count(*) FROM orders WHERE order_id < 10;
 
 -- [A]
-VACUUM (FULL, VERBOSE) orders;      -- 대기
+VACUUM (FULL, VERBOSE) orders;      -- waits
 
 -- [C]
-SELECT * FROM orders WHERE order_id = 1;   -- 대기
+SELECT * FROM orders WHERE order_id = 1;   -- waits
 ```
 
 **[ADMIN]**
@@ -909,19 +909,19 @@ ORDER BY granted DESC, pid;
 ```
 
 ```
-[B] 115860  AccessShareLock      보유
-      ↑ 막힘
-[A] 115824  AccessExclusiveLock  대기 (blocked_by = [B])
-      ↑ 막힘
-[C] 115869  AccessShareLock      대기 (blocked_by = [A])
+[B] 115860  AccessShareLock      held
+      ↑ blocked
+[A] 115824  AccessExclusiveLock  waiting (blocked_by = [B])
+      ↑ blocked
+[C] 115869  AccessShareLock      waiting (blocked_by = [A])
 ```
 
-- [C]가 원하는 `AccessShareLock`은 [B]와 충돌하지 않지만, 앞에 줄 선 [A] 때문에 기다립니다. PostgreSQL 락은 **줄 선 순서대로** 주며, 새치기를 허용하면 강한 락이 영원히 못 받을 수 있기 때문입니다.
-- 트랜잭션 하나를 열어 둔 세션 + `VACUUM FULL`/`ALTER TABLE`이 겹치면 **그 테이블의 모든 조회가 멈춥니다.** VACUUM FULL은 시작도 못 했는데 서비스 장애가 나는 패턴입니다. (시나리오 3과 연결)
-- `pg_blocking_pids()`는 줄서기까지 반영해 [C]를 막는 세션으로 바로 앞의 [A]를 보여줍니다.
-- 나머지 idle 세션(34925, 37769, 39564)은 앞 단계에서 쓰던 세션으로 락을 잡고 있지 않습니다.
+- The `AccessShareLock` [C] wants does not conflict with [B], yet it waits behind [A] in the queue. PostgreSQL grants locks **in queue order**; letting requests jump the queue could starve a strong lock forever.
+- One session holding a transaction open + `VACUUM FULL`/`ALTER TABLE` = **every query on that table stops.** VACUUM FULL has not even started, yet the service is down. (Links to scenario 3.)
+- `pg_blocking_pids()` accounts for the queue and reports [A], directly ahead, as the session blocking [C].
+- The other idle sessions (34925, 37769, 39564) are from earlier steps and hold no locks.
 
-**[B]** `COMMIT;` 후 [A]:
+After **[B]** runs `COMMIT;`, [A] shows:
 
 ```
 INFO:  vacuuming "public.orders"
@@ -931,10 +931,10 @@ CPU: user: 0.44 s, system: 0.41 s, elapsed: 0.94 s.
 VACUUM
 ```
 
-- 출력 형식이 다른 것은 VACUUM FULL이 내부적으로 `CLUSTER`와 같은 코드로 테이블을 새로 쓰기 때문입니다.
-- `0 removable`: 6번의 autovacuum이 이미 정리했습니다.
-- `2000000 nonremovable`: 행을 하나하나 복사하므로 추정치가 아닌 **정확한 값**입니다.
-- 주의: 오래 열린 트랜잭션이 볼 수 있는 dead tuple은 지우지 못하고 **그대로 새 파일에 복사**합니다. 공간도 못 줄이고 락만 오래 잡게 되므로 실행 전에 5번의 조회를 먼저 합니다.
+- The output format differs because VACUUM FULL rewrites the table with the same code as `CLUSTER`.
+- `0 removable`: step 6's autovacuum had already cleaned up.
+- `2000000 nonremovable`: it copies rows one by one, so this is an **exact count**, not an estimate.
+- Caution: dead tuples still visible to a long-open transaction cannot be removed and are **copied into the new file as-is.** You hold the lock without reclaiming space, so run the step 5 check first.
 
 ```sql
 :stat
@@ -957,81 +957,81 @@ FROM pgstattuple('orders');
  123 MB    |      0.3
 ```
 
-| 항목 | 전 | 후 |
+| Item | Before | After |
 |---|---|---|
 | heap | 184 MB | **123 MB** |
-| idx | 116 MB | **58 MB** (인덱스도 다시 만들어 블로트 제거) |
-| `filenode` | 18103 | **18281** (OID는 그대로, 데이터 파일만 교체) |
-| `free_pct` | 31.4 | **0.3** (시작 상태와 같음) |
+| idx | 116 MB | **58 MB** (indexes rebuilt, bloat gone) |
+| `filenode` | 18103 | **18281** (same OID, new data file) |
+| `free_pct` | 31.4 | **0.3** (same as the start) |
 
-- VACUUM FULL은 새 파일에 살아 있는 행만 꽉 채워 쓰고, 커밋 시 `relfilenode`를 바꾼 뒤 옛 파일을 지웁니다. 작업 중에는 두 파일이 동시에 있어 **테이블 크기만큼 디스크가 더 필요**합니다.
-- `last_vacuum`, `vacuum_count`, `n_live_tup`은 바뀌지 않았습니다. VACUUM FULL은 통계상 VACUUM으로 집계되지 않고 `pg_stat_user_tables`의 추정치도 갱신하지 않습니다(`pg_class.reltuples`는 갱신). **`last_vacuum`만 보고 VACUUM FULL 이력을 판단하면 틀릴 수 있습니다.**
+- VACUUM FULL writes only live rows, tightly packed, into a new file, switches `relfilenode` at commit, then removes the old file. Both files exist during the operation, so you need **extra disk equal to the table size**.
+- `last_vacuum`, `vacuum_count`, and `n_live_tup` did not change. VACUUM FULL is not counted as a VACUUM in the stats and does not update the `pg_stat_user_tables` estimates (it does update `pg_class.reltuples`). **Judging VACUUM FULL history from `last_vacuum` alone can be wrong.**
 
-> **실무 대안**
-> - `SET lock_timeout = '3s';` 후 실행해 오래 막히면 포기하게 합니다. 뒤에 줄 선 조회도 풀립니다.
-> - 서비스를 멈출 수 없으면 `pg_repack` 확장을 씁니다. (Supabase에서 사용 가능)
-> - 인덱스만 부풀었으면 `REINDEX INDEX CONCURRENTLY <인덱스명>;`
+> **Practical alternatives**
+> - Run it after `SET lock_timeout = '3s';` so it gives up if blocked too long, releasing the queries queued behind it.
+> - If the service cannot stop, use the `pg_repack` extension (available in Supabase).
+> - If only indexes are bloated, `REINDEX INDEX CONCURRENTLY <index_name>;`
 
 ---
 
-## 8. fillfactor와 HOT 업데이트
+## 8. fillfactor and HOT Updates
 
-### HOT 업데이트란
+### What is a HOT update
 
-**HOT(Heap-Only Tuple) 업데이트**는 UPDATE로 만든 새 행 버전을 **테이블(heap)에만** 쓰고, **인덱스에는 새 항목을 추가하지 않는** 업데이트입니다. 새 버전이 인덱스 없이 heap에만 있는 튜플이라 "Heap-Only Tuple"이라고 부릅니다.
+A **HOT (Heap-Only Tuple) update** writes the new row version **only to the table (heap)** and **adds no new entries to indexes.** The new version exists only in the heap with no index entry, hence "Heap-Only Tuple".
 
-| | 일반(non-HOT) UPDATE | HOT UPDATE |
+| | Normal (non-HOT) UPDATE | HOT UPDATE |
 |---|---|---|
-| 새 버전 위치 | 아무 페이지 (빈 공간이 있는 곳) | 옛 버전과 **같은 페이지** |
-| 인덱스 | **모든 인덱스**에 새 `ctid` 항목 추가 | 그대로 (옛 버전을 가리키는 항목 계속 사용) |
-| 새 버전 찾는 법 | 인덱스 항목이 바로 가리킴 | 인덱스 → 옛 버전 → `t_ctid`를 따라 새 버전 (HOT 체인) |
-| 통계 카운터 | `n_tup_newpage_upd` 등 | `n_tup_hot_upd` |
+| New version location | Any page with free space | **Same page** as the old version |
+| Indexes | New `ctid` entry added to **every index** | Unchanged (entries pointing to the old version keep being used) |
+| How the new version is found | Index entry points to it directly | Index → old version → follow `t_ctid` to the new version (HOT chain) |
+| Stats counter | `n_tup_newpage_upd`, etc. | `n_tup_hot_upd` |
 
-**HOT이 되는 조건 (둘 다 만족)**
+**Conditions for HOT (both required)**
 
-1. **인덱스가 참조하는 컬럼의 값이 하나도 바뀌지 않는다.** 키 컬럼, `INCLUDE` 컬럼, 표현식 인덱스의 컬럼, 부분 인덱스 조건의 컬럼이 모두 해당합니다. (PG 16부터 BRIN 같은 요약형 인덱스 컬럼은 HOT을 막지 않음)
-2. **같은 페이지에** 새 버전이 들어갈 빈 공간이 있다.
+1. **No column referenced by any index changes value.** This covers key columns, `INCLUDE` columns, columns used in expression indexes, and columns in partial index predicates. (From PG 16, columns in summarizing indexes like BRIN do not block HOT.)
+2. **The same page** has room for the new version.
 
-- 조건 1은 SQL 문장이 아니라 **실제 값**으로 판단합니다. `SET customer_id = customer_id`처럼 같은 값을 넣으면 HOT이 될 수 있습니다.
-- 조건 1만으로는 부족합니다. 이 실습의 `amount`는 어떤 인덱스에도 없지만, 8-1(ff100)에서는 페이지에 자리가 없어 HOT이 0.3%였습니다.
+- Condition 1 is judged by the **actual value**, not the SQL text. `SET customer_id = customer_id` writes the same value and can still be HOT.
+- Condition 1 alone is not enough. `amount` in this lab is in no index, yet in 8-1 (ff100) only 0.3% were HOT because the pages had no room.
 
-**같은 페이지의 빈 공간은 어디서 생기나 (네 가지 경우)**
+**Where free space on the same page comes from (four cases)**
 
-| # | 경우 | 빈 공간 | HOT 가능 | 실습에서 본 곳 |
+| # | Case | Free space | HOT possible | Seen in the lab |
 |---|---|---|---|---|
-| 1 | fillfactor로 비워 둔 공간 | 처음부터 페이지마다 일정 비율을 남김 | 가능 | 8-2: 흩어진 행 갱신 HOT 99.99% |
-| 2 | VACUUM이 정리한 공간 | dead tuple을 지우고 FSM에 등록 | 가능 | 4번: VACUUM 후 홀수 행 UPDATE HOT 약 62% |
-| 3 | page pruning이 정리한 공간 | 꽉 찬 페이지를 읽을 때 그 자리에서 정리 | 가능 | 4번: Seq Scan이 미리 정리해 VACUUM이 `0 removed` |
-| 4 | 정리되기 전의 dead tuple | 지워진 행이지만 아직 자리를 차지 | **불가** | 3번: `dead_pct` 31%인데 `free_pct` 0.3% |
+| 1 | Reserved by fillfactor | A fixed share of each page left empty from the start | Yes | 8-2: scattered rows, 99.99% HOT |
+| 2 | Freed by VACUUM | Dead tuples removed and registered in the FSM | Yes | Step 4: odd-row UPDATE after VACUUM, about 62% HOT |
+| 3 | Freed by page pruning | Cleaned on the spot when reading a full page | Yes | Step 4: Seq Scan cleaned first, so VACUUM showed `0 removed` |
+| 4 | Dead tuples not yet cleaned | Deleted rows still occupying space | **No** | Step 3: `dead_pct` 31% but `free_pct` 0.3% |
 
-4번 경우가 생기는 이유: VACUUM이나 page pruning이 아직 돌지 않았거나, 그 dead tuple을 볼 수 있는 오래 열린 트랜잭션이 있어 정리할 수 없습니다(5번).
+Case 4 happens when VACUUM or page pruning has not run yet, or when a long-open transaction can still see those dead tuples so they cannot be cleaned (step 5).
 
-> **요약:** 지운 행은 **정리된 뒤에야** 빈 공간이 되고, 그 공간이나 fillfactor로 남긴 공간이 같은 페이지에 있어야 HOT이 됩니다.
+> **Summary:** Deleted rows become free space **only after they are cleaned up**, and HOT requires that space, or space reserved by fillfactor, on the same page.
 
-**페이지 안에서 보이는 모습** (2번 실습)
+**What it looks like inside a page** (step 2)
 
 ```
-UPDATE 직후                     VACUUM 또는 page pruning 후
-lp 2: 옛 버전  ──┐               lp 2: REDIRECT → lp 4   (인덱스가 가리키는 체인 입구)
-  HEAP_HOT_UPDATED │
-lp 4: 새 버전  ◀──┘               lp 4: 새 버전
+Right after UPDATE                After VACUUM or page pruning
+lp 2: old version ──┐              lp 2: REDIRECT → lp 4   (chain entry the index points to)
+  HEAP_HOT_UPDATED  │
+lp 4: new version ◀─┘              lp 4: new version
   HEAP_ONLY_TUPLE
 ```
 
-**HOT의 이점**
+**Benefits of HOT**
 
-- **인덱스 블로트가 없습니다.** 인덱스에 항목을 추가하지 않아 페이지 분할도 없습니다. (3번에서 non-HOT으로 인덱스가 2배가 된 것과 비교)
-- **UPDATE가 빠르고 WAL이 적습니다.**
-- **VACUUM 없이도 공간이 회수됩니다.** HOT 버전은 page pruning만으로 정리되고 그 자리를 바로 재사용합니다. non-HOT 버전은 인덱스 항목을 지워야 하므로 VACUUM이 필요합니다.
+- **No index bloat.** No index entries are added, so no page splits. (Compare step 3, where non-HOT updates doubled the indexes.)
+- **Faster UPDATEs and less WAL.**
+- **Space is reclaimed even without VACUUM.** HOT versions are cleaned by page pruning alone and their space is reused immediately. Non-HOT versions need VACUUM because index entries must be removed.
 
-**HOT 비율 높이는 법**
+**How to raise the HOT ratio**
 
-- 자주 바뀌는 컬럼(상태값, 카운터, 수정 시각)에는 꼭 필요하지 않으면 인덱스를 만들지 않습니다.
-- `fillfactor`를 낮춰 페이지마다 여유 공간을 남깁니다.
-- VACUUM이 제때 돌게 해서 페이지 안의 dead tuple 공간을 계속 비워 줍니다.
-- 모니터링: `n_tup_hot_upd / n_tup_upd` 비율이 낮은 테이블이 튜닝 대상입니다.
+- Avoid indexing frequently changing columns (status, counters, modified timestamps) unless necessary.
+- Lower `fillfactor` to leave room in each page.
+- Make sure VACUUM runs in time to keep freeing dead tuple space within pages.
+- Monitoring: tables with a low `n_tup_hot_upd / n_tup_upd` ratio are tuning candidates.
 
-### 8-1. fillfactor 100 (VACUUM FULL 직후, 꽉 찬 페이지)
+### 8-1. fillfactor 100 (right after VACUUM FULL, full pages)
 
 ```sql
 UPDATE orders SET amount = amount + 1 WHERE order_id % 20 = 0;
@@ -1045,15 +1045,15 @@ SELECT pg_stat_force_next_flush();
     2121985 |     100000 |   2350038 |        618034 |           1732004 | ... | 129 MB | 58 MB
 ```
 
-| 항목 | 증가분 |
+| Item | Increase |
 |---|---|
 | hot / newpage | **271 (0.3%) / 99,729** |
 | heap | 123 → **129 MB** |
 | idx | 58 → **58 MB** |
 
-- 인덱스가 커지지 않은 이유: VACUUM FULL이 인덱스를 다시 만들며 B-tree 기본 fillfactor 90에 따라 리프마다 10%를 비워 뒀습니다. 리프당 약 360항목 중 약 18개(20개 중 1개)가 추가되어 비워 둔 공간(약 50항목분)에 들어갔습니다. 3번(2개 중 1개, 리프당 약 180개)은 이 여유를 넘어 모든 리프가 쪼개졌습니다. **인덱스는 이미 fillfactor로 블로트를 막고 있었습니다.**
+- Why the indexes did not grow: VACUUM FULL rebuilt them with the B-tree default fillfactor 90, leaving 10% free in each leaf. About 18 of the ~360 entries per leaf (1 in 20) were added, fitting in the reserved space (room for about 50 entries). In step 3 (1 in 2, about 180 per leaf) this slack was exceeded and every leaf split. **The indexes were already protected from bloat by their fillfactor.**
 
-> **실행 중 실수:** 처음에 UPDATE 전 `:stat`을 붙여 카운터가 그대로였습니다. 정상이면 `UPDATE 100000`이 출력됩니다. `pg_stat_force_next_flush()`는 **실행한 세션 자신**의 통계만 바로 내보내므로 UPDATE와 같은 세션에서 실행합니다.
+> **Mistake during the run:** At first the `:stat` from before the UPDATE was pasted, so the counters had not changed. A successful run prints `UPDATE 100000`. `pg_stat_force_next_flush()` flushes only **the calling session's** stats, so run it in the same session as the UPDATE.
 
 ### 8-2. fillfactor 90
 
@@ -1069,8 +1069,8 @@ VACUUM FULL orders;
     2000000 |          0 |   2350038 |        618034 |           1732004 | ... | 2026-12-14 01:27:35.843763+00 | ... |                5 | 137 MB | 58 MB
 ```
 
-- heap 137 MB ≈ 123 MB ÷ 0.9. 페이지마다 10%를 비웠습니다.
-- 그 사이 autovacuum이 돌았습니다(시드니 12:27:35). 6번에서 낮춘 scale factor 설정이 남아 있어 8-1의 dead tuple 10만 개(임계값 약 2만 초과)를 1분 안에 정리했습니다. 테이블 전체를 읽어 `n_live_tup`도 200만으로 바로잡혔습니다.
+- heap 137 MB ≈ 123 MB ÷ 0.9. Each page has 10% left empty.
+- Autovacuum ran in between (12:27:35 Sydney). The lowered scale factor from step 6 was still set, so the 100K dead tuples from 8-1 (over the ~20K threshold) were cleaned within a minute. It read the whole table, correcting `n_live_tup` to 2M.
 
 ```sql
 UPDATE orders SET amount = amount + 1 WHERE order_id % 20 = 0;
@@ -1084,9 +1084,9 @@ SELECT pg_stat_force_next_flush();
     2000000 |     100000 |   2450038 |        629547 |           1820491 | ... | 143 MB | 58 MB
 ```
 
-- 예상(HOT 거의 100%)과 달리 **hot 11,513 (11.5%) / newpage 88,487**, heap +6 MB.
+- Unlike the expected ~100% HOT: **hot 11,513 (11.5%) / newpage 88,487**, heap +6 MB.
 
-### 8-3. 원인: 갱신 대상이 한쪽에 몰려 있었다
+### 8-3. Cause: the target rows were clustered together
 
 ```sql
 SELECT count(*)                                   AS rows,
@@ -1102,16 +1102,16 @@ FROM orders WHERE order_id % 20 = 0;
  100000 |  1916 |         5 |    18263
 ```
 
-- 고르게 퍼져 있다면 거의 모든 페이지(약 18,300개)에 5~6개씩 있어야 하는데, 약 10%의 페이지에 몰려 있습니다.
-- 과정:
-  1. 8-1에서 `% 20 = 0` 10만 행의 새 버전이 전부 테이블 끝 새 페이지로 갔습니다. 그 페이지들에는 **`% 20 = 0` 행만** 있었습니다.
-  2. VACUUM FULL은 행을 `order_id` 순서가 아니라 **원래 파일의 물리 순서대로** 복사하므로, 새 파일의 마지막 약 7 MB도 그 행들만으로 채워졌습니다.
-  3. 8-2의 UPDATE는 그 페이지의 행을 **모두** 갱신하려 했고, 비워 둔 10%(약 800바이트)에는 약 114행 중 12개 정도만 들어갑니다. 12 ÷ 114 ≈ 10.5% ≈ 실제 11.5%.
-- 1,916페이지 구성: VACUUM FULL 직후 `% 20 = 0`만 있던 약 880페이지(HOT 11,513개가 남음) + 이번에 다른 페이지로 간 88,487개가 채운 끝 페이지 약 780개(새 페이지도 fillfactor 90 준수) + FSM이 찾아 준 앞쪽 페이지에 흩어진 일부(`first_blk` 5).
+- If spread evenly, there would be 5–6 per page across almost all ~18,300 pages. Instead they sit in about 10% of the pages.
+- How it happened:
+  1. In 8-1, the new versions of all 100K `% 20 = 0` rows went to new pages at the end. Those pages held **only `% 20 = 0` rows**.
+  2. VACUUM FULL copies rows in **the old file's physical order**, not `order_id` order, so the last ~7 MB of the new file was filled with only those rows.
+  3. 8-2's UPDATE tried to update **every** row on those pages, but the reserved 10% (about 800 bytes) fits only about 12 of ~114 rows. 12 ÷ 114 ≈ 10.5% ≈ the observed 11.5%.
+- The 1,916 pages: about 880 pages that held only `% 20 = 0` rows right after VACUUM FULL (the 11,513 HOT versions stayed here) + about 780 end pages filled by the 88,487 versions that moved (new pages also respect fillfactor 90) + a few scattered into earlier pages found via the FSM (`first_blk` 5).
 
-**고르게 흩어진 행으로 다시 비교:**
+**Compare again with evenly scattered rows:**
 
-홀수 행은 3번 이후 한 번도 옮겨지지 않아 앞쪽 페이지에 고르게 퍼져 있습니다.
+Odd rows have not moved since step 3, so they are spread evenly over the front pages.
 
 ```sql
 UPDATE orders SET amount = amount + 1 WHERE order_id % 40 = 1;
@@ -1125,22 +1125,22 @@ SELECT pg_stat_force_next_flush();
     2000000 |      50000 |   2500038 |        679544 |           1820494 | ... | 2026-12-14 01:29:36.909076+00 | ... |                6 | 143 MB | 58 MB
 ```
 
-- **hot 49,997 (99.99%) / newpage 3**, heap과 idx 변화 없음.
-- autovacuum(시드니 12:29:36)이 이 UPDATE 전에 직전 dead tuple 10만 개를 정리했습니다.
+- **hot 49,997 (99.99%) / newpage 3**, no change in heap or idx.
+- Autovacuum (12:29:36 Sydney) cleaned the previous 100K dead tuples before this UPDATE.
 
-| 경우 | HOT 비율 | heap 증가 |
+| Case | HOT ratio | heap growth |
 |---|---|---|
 | ff100, `% 20 = 0` | 0.3% | +6 MB |
-| ff90, `% 20 = 0` (쏠린 행) | 11.5% | +6 MB |
-| ff90, `% 40 = 1` (흩어진 행) | **99.99%** | **0** |
+| ff90, `% 20 = 0` (clustered rows) | 11.5% | +6 MB |
+| ff90, `% 40 = 1` (scattered rows) | **99.99%** | **0** |
 
-> - fillfactor는 갱신 대상이 페이지마다 조금씩 **흩어져 있을 때** 효과가 큽니다.
-> - 같은 행 집합을 반복 갱신하면 그 행들이 테이블 끝으로 모여 효과가 떨어집니다. fillfactor를 더 낮추거나(70~80) VACUUM으로 빈 공간을 계속 만들어 줘야 합니다.
-> - **트레이드오프:** fillfactor를 낮추면 테이블이 처음부터 커지고 Seq Scan 비용도 늘어납니다. 같은 행을 자주 UPDATE하는 테이블에 70~90, INSERT 위주 테이블은 100.
+> - fillfactor works best when updates are **scattered** a few per page.
+> - Repeatedly updating the same set of rows gathers them at the end of the table and weakens the effect. Lower fillfactor further (70–80) or keep freeing space with VACUUM.
+> - **Trade-off:** a lower fillfactor makes the table bigger from the start and raises Seq Scan cost. Use 70–90 for tables whose rows are updated often, 100 for insert-mostly tables.
 
 ---
 
-## 9. XID 나이와 FREEZE
+## 9. XID Age and FREEZE
 
 ```sql
 SELECT relname, age(relfrozenxid) AS xid_age,
@@ -1166,10 +1166,10 @@ FROM pg_database ORDER BY 2 DESC;
  lab_restore |  157855
 ```
 
-- `orders` 117: VACUUM FULL과 이후 autovacuum이 `relfrozenxid`를 거의 현재로 앞당겼습니다.
-- 모든 DB가 157,855: `datfrozenxid`는 DB 안 모든 테이블(시스템 카탈로그 포함) 중 가장 오래된 `relfrozenxid`입니다. 아직 어느 DB도 이 값을 앞당긴 적이 없어 클러스터 생성 시점 값에 머물러 있으므로, 사실상 **이 클러스터가 지금까지 쓴 XID 총량**입니다. 2억의 약 0.08%.
-- 하루 사이 약 1만 개(147,875 → 157,855)를 썼고 대부분 Supabase 백그라운드 작업입니다. 운영 DB는 초당 수천 개씩 써서 며칠 만에 2억에 닿기도 해 이 값을 모니터링합니다.
-- `lab_restore`는 시나리오 4에서 만든 DB입니다. `template0`은 접속 불가 DB라 autovacuum이 관리합니다.
+- `orders` 117: VACUUM FULL and the autovacuums after it moved `relfrozenxid` to almost the current XID.
+- All DBs at 157,855: `datfrozenxid` is the oldest `relfrozenxid` among all tables in the DB, including system catalogs. No DB has advanced it yet, so it is still the value from cluster creation, effectively **the total XIDs this cluster has used**. About 0.08% of 200M.
+- About 10,000 used in one day (147,875 → 157,855), mostly Supabase background jobs. Production DBs can use thousands per second and reach 200M in days, which is why this is monitored.
+- `lab_restore` was created in scenario 4. `template0` does not accept connections; autovacuum manages it.
 
 ```sql
 VACUUM (FREEZE, VERBOSE) orders;
@@ -1196,17 +1196,17 @@ system usage: CPU: user: 0.11 s, system: 0.19 s, elapsed: 0.39 s
  orders  |   0
 ```
 
-| 줄 | 의미 |
+| Line | Meaning |
 |---|---|
-| `aggressively vacuuming` | FREEZE 옵션은 aggressive 모드. "모두 보임"만 표시된 페이지도 읽고 "모두 얼려짐(all-frozen)" 페이지만 건너뜀. wraparound 방지 autovacuum도 이 모드 |
-| `150000 tuples frozen` | 8-2의 UPDATE 10만 + 5만 = 15만. VACUUM FULL은 행을 나이와 관계없이 얼리며, 그 뒤 autovacuum이 VM에 all-frozen을 표시해 약 38% 페이지를 건너뜀. 이번에 얼린 것은 VACUUM FULL 이후 새로 생긴 버전뿐 |
-| `index scan bypassed: 3 dead item identifiers` | 정리할 인덱스 항목이 너무 적어 인덱스 전체를 훑지 않고 미룸 (PG 14+) |
-| `11266 full page images, 78957144 bytes` | 행 15만 개를 얼리는 데 WAL 약 **79 MB**. 체크포인트 후 처음 수정하는 페이지는 8 KB 전체를 기록(11,266 × 8 KB ≈ 88 MB) |
-| `age = 0` | 모든 행이 얼었거나 기준선 이후에 생김 |
+| `aggressively vacuuming` | FREEZE runs in aggressive mode: pages marked only "all-visible" are read too; only "all-frozen" pages are skipped. Anti-wraparound autovacuum uses this mode |
+| `150000 tuples frozen` | 100K + 50K from the 8-2 UPDATEs = 150K. VACUUM FULL freezes rows regardless of age, then autovacuum marked pages all-frozen in the VM, letting this run skip about 38% of pages. Only versions created after VACUUM FULL were frozen now |
+| `index scan bypassed: 3 dead item identifiers` | Too few index entries to justify scanning whole indexes, so cleanup was deferred (PG 14+) |
+| `11266 full page images, 78957144 bytes` | Freezing 150K rows produced about **79 MB** of WAL. The first change after a checkpoint logs the whole 8 KB page (11,266 × 8 KB ≈ 88 MB) |
+| `age = 0` | Every row is frozen or newer than the cutoff |
 
-> 큰 테이블에 wraparound 방지 VACUUM이 돌면 테이블 크기만큼 WAL이 쏟아져 디스크, 아카이빙, 복제 지연에 영향을 줍니다. 평소 autovacuum이 조금씩 얼려 두도록 하는 것이 중요합니다. (시나리오 4, 6과 연결)
+> An anti-wraparound VACUUM on a large table can produce WAL roughly the size of the table, affecting disk, archiving, and replication lag. It matters that autovacuum freezes a little at a time in normal operation. (Links to scenarios 4 and 6.)
 
-얼린 행의 플래그 확인 (선택, **[ADMIN]**):
+Checking frozen flags (optional, **[ADMIN]**):
 
 ```sql
 SELECT h.lp, h.t_xmin, f.raw_flags, f.combined_flags
@@ -1215,138 +1215,138 @@ FROM heap_page_items(get_raw_page('orders', 0)) h,
 LIMIT 3;
 ```
 
-`raw_flags`에 `HEAP_XMIN_COMMITTED`와 `HEAP_XMIN_INVALID`가 함께, `combined_flags`에 `HEAP_XMIN_FROZEN`이 보이고, `t_xmin`에는 원래 XID가 남아 있습니다.
+`raw_flags` shows `HEAP_XMIN_COMMITTED` and `HEAP_XMIN_INVALID` together, `combined_flags` shows `HEAP_XMIN_FROZEN`, and `t_xmin` still holds the original XID.
 
-### 9-1. XID wraparound의 원리
+### 9-1. How XID Wraparound Works
 
-**XID는 순환 번호입니다.** 행 헤더에 `xmin`, `xmax`를 32비트(4바이트)로 저장하므로 약 42억 개를 다 쓰면 다시 처음(3)으로 돌아옵니다. 0, 1, 2는 예약값(무효, 초기화용, 옛 frozen 표시)입니다. 숫자만 보고는 앞뒤를 알 수 없어서 **현재 XID 기준으로 뒤쪽 약 21억은 과거, 앞쪽 약 21억은 미래**로 해석합니다. 실제로 미래 XID를 가진 행이 있는 것이 아니라, 원 위에서 앞뒤를 정하기 위한 해석 규칙입니다.
+**XIDs are circular numbers.** The row header stores `xmin` and `xmax` as 32 bits (4 bytes), so after about 4.2 billion they start over (from 3). 0, 1, and 2 are reserved (invalid, bootstrap, old frozen marker). A number alone cannot tell you order, so **relative to the current XID, the ~2.1 billion behind are the past and the ~2.1 billion ahead are the future.** No row actually holds a future XID; it is an interpretation rule for ordering points on a circle.
 
-**작은 숫자로 본 예:** XID가 0~99, 현재 기준 뒤로 50개는 과거, 앞으로 49개는 미래. 행은 XID 10이 만들었습니다.
+**Small-number example:** XIDs are 0–99, 50 behind the current XID are past, 49 ahead are future. The row was created by XID 10.
 
-현재 XID = 30 (행이 보임):
+Current XID = 30 (row visible):
 
 ```
-          과거 50개                     현재           미래 49개
+          past (50)                     current        future (49)
 [ 80 … 99, 0 … 10 … 29 ]  ─  30  ─  [ 31 … 79 ]
               ↑
-          행 생성(10)
+        row created (10)
 ```
 
-- 현재(30)는 행을 만든 시점(10)보다 20만큼 후, 즉 XID 10은 현재보다 20만큼 **과거**입니다. 과거에 커밋된 트랜잭션이 만든 행이므로 보입니다.
+- The current XID (30) is 20 after the row's creation (10); that is, XID 10 is 20 in the **past** relative to now. A row created by a committed past transaction is visible.
 
-현재 XID = 61 (행이 사라짐):
+Current XID = 61 (row disappears):
 
 ```
-     과거 50개            현재           미래 49개
+     past (50)            current        future (49)
 [ 11 … 60 ]  ─  61  ─  [ 62 … 99, 0 … 10 ]
                                        ↑
-                                   행 생성(10)
+                                 row created (10)
 ```
 
-- 61에서 뒤로 50칸은 11까지라 10은 과거 범위를 벗어납니다. 앞으로 세면 62 … 99, 0 … 10으로 49칸이라 **미래**로 판단됩니다.
+- 50 steps back from 61 reaches 11, so 10 is outside the past window. Counting forward, 62 … 99, 0 … 10 is 49 steps, so it is judged to be in the **future**.
 
 ```
-현재 60:  과거 [ 10 … 59 ]   → 10은 과거 맨 끝       → 보임
-현재 61:  과거 [ 11 … 60 ]   → 10이 밀려나 미래로    → 안 보임
+current 60:  past [ 10 … 59 ]   → 10 at the far end of the past  → visible
+current 61:  past [ 11 … 60 ]   → 10 pushed out into the future  → not visible
 ```
 
-**61이 되어도 행 자체는 바뀌지 않습니다.**
+**At 61 the row itself does not change.**
 
 ```
-행 헤더 (디스크)         현재 XID    비교 결과        조회
-t_xmin = 10              60          10은 과거        보임
-t_xmin = 10 (그대로)     61          10은 미래        안 보임
+row header (disk)        current XID   comparison       query
+t_xmin = 10              60            10 is past       visible
+t_xmin = 10 (same)       61            10 is future     not visible
 ```
 
-**"사라진다"의 의미:** `SELECT`, `UPDATE`, `DELETE`는 행 버전을 하나씩 읽을 때마다 가시성 검사(`xmin`이 과거이고 커밋됐나, `xmax`가 비었거나 아직 안 지워졌나)를 합니다. 61에서는 이 검사에서 건너뛰는 행이 됩니다. 데이터는 디스크에 있지만 "아직 생기지 않은 행"으로 취급됩니다.
+**What "disappears" means:** `SELECT`, `UPDATE`, and `DELETE` run a visibility check on each row version they read (is `xmin` in the past and committed; is `xmax` empty or not yet effective). At 61 the row fails this check and is skipped. The data is on disk but treated as a "row that does not exist yet".
 
-| SQL | 현재 60 | 현재 61 |
+| SQL | current 60 | current 61 |
 |---|---|---|
-| `SELECT * FROM orders WHERE order_id = 1` | 1행 | **0행** |
+| `SELECT * FROM orders WHERE order_id = 1` | 1 row | **0 rows** |
 | `SELECT count(*) FROM orders` | 2,000,000 | **1,999,999** |
 | `UPDATE orders ... WHERE order_id = 1` | `UPDATE 1` | **`UPDATE 0`** |
-| `pageinspect`로 페이지 보기 | 행 있음 | **행 있음** |
+| Looking at the page with `pageinspect` | row present | **row present** |
 
-1번 실습에서 [B]가 커밋되지 않은 130738의 새 버전을 못 본 것과 같은 검사입니다. wraparound는 이 검사가 **오래된 행에 잘못된 답**을 내는 경우입니다.
+It is the same check that kept [B] from seeing uncommitted 130738's new version in step 1. Wraparound is when this check gives **the wrong answer for an old row.**
 
-**행에는 몇 바퀴째 번호인지 적혀 있지 않습니다.** 그래서 "지난 바퀴의 행이니 따로 검사한다"는 불가능하고, 설계를 거꾸로 합니다.
+**A row does not record which lap its number is from.** So "check it specially because it is from the last lap" is impossible, and the design works the other way around.
 
 ```
-규칙: 얼리지 않은 행의 xmin은 현재에서 21억 이상 멀어지면 안 된다
-방법: 그 전에 VACUUM이 FREEZE해서 숫자 비교 대상에서 뺀다
+Rule:   an unfrozen row's xmin must never be more than 2.1 billion behind the current XID
+Method: before that, VACUUM freezes it, removing it from numeric comparison
 ```
 
-| 행 상태 | 검사 방식 |
+| Row state | How it is checked |
 |---|---|
-| 얼리지 않은 행 | `xmin`을 현재 XID와 순환 비교 (21억 안쪽이라는 보장이 있어 항상 맞음) |
-| 얼린 행 | 숫자 비교를 하지 않고 무조건 과거로 처리 |
+| Not frozen | `xmin` compared circularly to the current XID (guaranteed within 2.1 billion, so always correct) |
+| Frozen | No numeric comparison; always treated as past |
 
-**FREEZE는 행에 플래그를 답니다.**
+**FREEZE sets a flag on the row.**
 
 ```
-FREEZE 전:  t_xmin = 10,  플래그: HEAP_XMIN_COMMITTED
-FREEZE 후:  t_xmin = 10,  플래그: HEAP_XMIN_COMMITTED + HEAP_XMIN_INVALID
-                                  = HEAP_XMIN_FROZEN
+before FREEZE:  t_xmin = 10,  flags: HEAP_XMIN_COMMITTED
+after FREEZE:   t_xmin = 10,  flags: HEAP_XMIN_COMMITTED + HEAP_XMIN_INVALID
+                                     = HEAP_XMIN_FROZEN
 ```
 
-- 원래 함께 성립할 수 없는 "커밋됨 + 무효" 조합을 frozen 표시로 씁니다.
-- `t_xmin` 값은 추적용으로 남깁니다. (PG 9.4 전에는 특수값 2로 덮어씀)
-- 얼린 행은 **언제 얼려졌는지 모릅니다.** 행에는 플래그 비트만 바뀌고 시각이나 XID를 따로 적지 않습니다. 테이블 단위로는 `relfrozenxid`(이 XID보다 오래된 행은 모두 얼려짐)와 `last_vacuum`/`last_autovacuum`이 단서입니다. 생성 시각은 `track_commit_timestamp`를 켜야 XID별로 남고, 이것도 오래된 기록은 지워집니다.
+- The "committed + invalid" combination, which cannot otherwise occur together, is used as the frozen marker.
+- The `t_xmin` value is kept for forensics. (Before PG 9.4 it was overwritten with the special value 2.)
+- A frozen row **does not know when it was frozen.** Only flag bits change; no time or XID is recorded. At the table level, `relfrozenxid` (all rows older than this XID are frozen) and `last_vacuum`/`last_autovacuum` are the only clues. Creation time is kept per XID only with `track_commit_timestamp` on, and old entries are removed.
 
-**실제로는 61까지 가지 않습니다.** 얼리지 않은 행이 한계에 가까워지면 경고를 내고, 한계 약 300만 XID 전에는 **새 쓰기 트랜잭션을 거부**합니다. 행이 사라지는 대신 쓰기를 멈추는 쪽을 택합니다. 그 전에 `autovacuum_freeze_max_age`(2억)에서 강제 FREEZE가 먼저 돌기 때문에 정상 운영에서는 거기까지 가지 않습니다.
+**In practice it never reaches 61.** As unfrozen rows approach the limit, PostgreSQL issues warnings, and about 3 million XIDs before the limit it **refuses new write transactions**, choosing to stop writes rather than let rows disappear. Forced FREEZE at `autovacuum_freeze_max_age` (200M) kicks in long before that, so normal operation never gets there.
 
-### 9-2. 왜 4바이트 + FREEZE인가
+### 9-2. Why 4 Bytes + FREEZE
 
-- **xid8:** PostgreSQL 내부에는 64비트 XID도 있습니다. **상위 32비트가 바퀴 수(epoch), 하위 32비트가 XID**입니다. `pg_current_xact_id()`가 반환하는 값이며, 아직 한 바퀴도 안 돌아 130738처럼 보였습니다. 행 헤더에는 32비트만 들어갑니다.
-- **8바이트로 늘리면:** `xmin`, `xmax` 둘 다라 행마다 8바이트 증가.
+- **xid8:** PostgreSQL also has a 64-bit XID internally: **the upper 32 bits are the lap count (epoch), the lower 32 bits are the XID.** `pg_current_xact_id()` returns it; it looked like 130738 because no lap has completed yet. Only 32 bits go into the row header.
+- **If widened to 8 bytes:** both `xmin` and `xmax`, so 8 more bytes per row.
 
-| 행 수 | 늘어나는 크기 |
+| Rows | Added size |
 |---|---|
-| 100만 | 약 7.6 MB |
-| 200만 (`orders`) | 약 15 MB |
-| 10억 | 약 7.5 GB |
+| 1 million | about 7.6 MB |
+| 2 million (`orders`) | about 15 MB |
+| 1 billion | about 7.5 GB |
 
-  `orders`처럼 행이 약 64바이트면 약 13% 증가입니다. 인덱스 항목에는 XID가 없어 인덱스 크기는 늘지 않습니다.
+  With rows of about 64 bytes like `orders`, that is about 13% more. Index entries do not contain XIDs, so indexes do not grow.
 
-- **FREEZE의 비용:** 공간을 아끼는 대신 VACUUM이 결국 거의 모든 페이지를 한 번은 읽고 고쳐야 하고, 9번처럼 WAL이 많이 생깁니다. **공간은 아끼고 유지보수 I/O로 비용을 치르는 설계**입니다.
+- **Cost of FREEZE:** saving space means VACUUM must eventually read and modify almost every page once, and as in step 9 it generates a lot of WAL. It is **a design that saves space and pays in maintenance I/O.**
 
-**다른 설계들**
+**Other designs**
 
-1. **페이지 단위 기준값:** 페이지 헤더에 64비트 `xid_base`를 페이지당 한 번 저장하고, 행에는 기준값과의 차이만 32비트로 적습니다(건물 번호 + 호수 비유).
+1. **Per-page base value:** store a 64-bit `xid_base` once per page in the page header, and only the 32-bit difference from it in each row (like a building number plus unit numbers).
 
 ```
-페이지 헤더:  xid_base = 10,000,000,000   (64비트, 페이지당 1번)
+page header:  xid_base = 10,000,000,000   (64-bit, once per page)
 
-행 1:  t_xmin = 5      → 실제 XID = 10,000,000,005
-행 2:  t_xmin = 120    → 실제 XID = 10,000,000,120
+row 1:  t_xmin = 5      → real XID = 10,000,000,005
+row 2:  t_xmin = 120    → real XID = 10,000,000,120
 ```
 
-   - 행 크기는 그대로, 64비트로 비교하니 순환 애매함이 없습니다. 페이지당 8바이트(약 0.1%)만 늘어납니다.
-   - 행을 읽을 때 헤더와 행을 함께 보지만, 행은 항상 페이지 단위로 메모리에 올라오고 헤더 뒤의 line pointer 배열도 이미 읽으므로 **추가 I/O 없이 덧셈 한 번**입니다. 진짜 어려움은 코드가 행 XID를 다룰 때마다 페이지 정보를 함께 알아야 하는 구현 복잡도와 기존 파일 형식 호환입니다.
-   - **rebase:** 새로 쓸 XID(새 버전의 `xmin`, 옛 버전의 `xmax`)가 `기준값 ~ 기준값 + 약 42억`을 넘으면 기준값을 옮깁니다. 베이스만 바꾸면 모든 행의 실제 XID가 달라지므로(예: +100 하면 …005가 …105로) 각 행 값에서 옮긴 만큼 빼야 합니다. 새 기준값보다 오래된 행은 차이가 음수라 적을 수 없어 먼저 FREEZE하거나 정리합니다. 고치는 범위는 **그 페이지 하나**입니다.
+   - Row size stays the same, comparisons are 64-bit so there is no circular ambiguity, and each page grows by only 8 bytes (about 0.1%).
+   - Reading a row involves both the header and the row, but rows are always loaded a page at a time and the line pointer array right after the header is read anyway, so it is **one addition with no extra I/O.** The real difficulty is implementation complexity (code handling a row's XID must always know its page) and compatibility with the existing file format.
+   - **Rebase:** when an XID to be written (a new version's `xmin`, an old version's `xmax`) falls outside `base … base + ~4.2 billion`, the base must move. Changing only the base would shift every row's real XID (e.g. +100 turns …005 into …105), so the moved amount must be subtracted from each row. Rows older than the new base would go negative and cannot be stored, so they must be frozen or cleaned first. Only **that one page** is rewritten.
 
 ```
 xid_base +100
-행 2: 120 − 100 = 20   → 실제 10,000,000,120  ✓
-행 1:   5 − 100 = −95  → 저장 불가 → 먼저 FREEZE/정리
+row 2: 120 − 100 = 20   → real 10,000,000,120  ✓
+row 1:   5 − 100 = −95  → cannot store → FREEZE/clean first
 ```
 
-   | rebase 계기 | 필요 여부 |
+   | Rebase trigger | Needed? |
    |---|---|
-   | 쓸 XID가 범위를 벗어남 | 반드시 |
-   | VACUUM이 미리 정리 | 설계에 따라 선택 |
-   | 읽기만 함 | 불필요 |
-   | FREEZE 자체 | 아님 (rebase를 위한 준비 단계) |
+   | XID to write is out of range | Always |
+   | VACUUM doing it ahead of time | Optional, depends on design |
+   | Reads only | No |
+   | FREEZE itself | No (it is a preparation step for rebase) |
 
-   - FREEZE가 완전히 없어지지는 않지만 "21억 전에 전부 얼려야 하는" 서버 전체 마감이 사라집니다. PostgreSQL 커뮤니티의 64비트 XID 패치 방향이며, 일부 상용 파생 제품이 사용합니다. 공식 버전에는 아직 없습니다.
+   - FREEZE does not disappear entirely, but the server-wide deadline of "freeze everything within 2.1 billion" goes away. This is the direction of the PostgreSQL community's 64-bit XID patch, and some commercial PostgreSQL derivatives use it. It is not in the official release yet.
 
-2. **undo 기반 MVCC:** Oracle, MySQL(InnoDB)은 옛 버전을 테이블 밖 undo 영역에 두고 더 큰 번호 공간(InnoDB 트랜잭션 ID 6바이트)을 써서 FREEZE가 필요 없습니다. 대신 undo 관리 비용이 있습니다.
+2. **Undo-based MVCC:** Oracle and MySQL (InnoDB) keep old versions in a separate undo area and use a larger ID space (InnoDB transaction IDs are 6 bytes), so they need no FREEZE. Instead they pay the cost of undo management.
 
-> **정리:** 행 헤더의 XID를 4바이트로 유지하는 PostgreSQL 설계에서 오래된 행과 새 행을 구별하는 장치가 FREEZE입니다. 다른 설계도 있지만 각각 다른 비용이 있습니다.
+> **Summary:** In PostgreSQL's design, which keeps the row-header XID at 4 bytes, FREEZE is the mechanism that tells old rows from new ones. Other designs exist, each with its own costs.
 
 ---
 
-## 10. 정리 (원래 상태로 되돌리기)
+## 10. Cleanup (Restore the Original State)
 
 ```sql
 ALTER TABLE orders RESET (autovacuum_enabled, autovacuum_vacuum_scale_factor, fillfactor);
@@ -1357,45 +1357,45 @@ SELECT relname, reloptions FROM pg_class WHERE relname = 'orders';
 :stat
 ```
 
-- `reloptions`가 NULL, heap 약 123 MB, idx 약 58 MB면 완료입니다. `amount` 값은 여러 번 +1 되었지만 이후 시나리오에는 영향이 없습니다.
-- 남은 idle 세션([B], [C], 예전 [ADMIN] 등)은 `\q`로 닫습니다.
-- `pageinspect`, `pgstattuple` 확장과 `pg_stat_scan_tables` 권한은 이후 분석에 쓸 수 있도록 유지합니다.
+- Done when `reloptions` is NULL, heap is about 123 MB, and idx is about 58 MB. `amount` was incremented several times, which does not affect later scenarios.
+- Close leftover idle sessions ([B], [C], old [ADMIN], etc.) with `\q`.
+- Keep the `pageinspect` and `pgstattuple` extensions and the `pg_stat_scan_tables` grant for later analysis.
 
-> 실행 결과는 기록하지 않았습니다.
+> Output not recorded.
 
 ---
 
-## 기록표
+## Results Log
 
-| 단계 | heap | idx | n_dead_tup | 기타 |
+| Step | heap | idx | n_dead_tup | Other |
 |---|---|---|---|---|
-| 0. 시작 | 123 MB | 58 MB | 0 | upd 37 / hot 12 / newpage 25 |
-| 3. 블로트 전 | 123 MB | 58 MB | 1 | Seq Scan 15,730블록, 104 ms, dead_pct 0.0, free_pct 0.3 |
-| 3. 50% UPDATE 후 | 184 MB | 116 MB | 1,000,001 | Seq Scan 23,588블록, 209 ms, dead_pct 31.1, free_pct 0.3, PK 밀도 66.39 / 단편화 50 |
-| 4. VACUUM 후 | 184 MB | 116 MB | 0 | free_pct 31.4, PK 밀도 45.19, `0 removed` / 999,041 dead items |
-| 4. 나머지 50% UPDATE 후 | 184 MB | 116 MB | 1,000,000 | hot 615,746 / newpage 384,254 |
-| 5. 트랜잭션 열린 채 VACUUM | 184 MB | 116 MB | | not yet removable 200,000 → 종료 후 200,000 removed |
-| 6. autovacuum 후 | 184 MB | 116 MB | 0 | 시드니 12:20:34, autovacuum_count 4 |
-| 7. VACUUM FULL 후 | 123 MB | 58 MB | 0 | filenode 18103 → 18281, free_pct 0.3 |
+| 0. Start | 123 MB | 58 MB | 0 | upd 37 / hot 12 / newpage 25 |
+| 3. Before bloat | 123 MB | 58 MB | 1 | Seq Scan 15,730 blocks, 104 ms, dead_pct 0.0, free_pct 0.3 |
+| 3. After 50% UPDATE | 184 MB | 116 MB | 1,000,001 | Seq Scan 23,588 blocks, 209 ms, dead_pct 31.1, free_pct 0.3, PK density 66.39 / fragmentation 50 |
+| 4. After VACUUM | 184 MB | 116 MB | 0 | free_pct 31.4, PK density 45.19, `0 removed` / 999,041 dead items |
+| 4. After other 50% UPDATE | 184 MB | 116 MB | 1,000,000 | hot 615,746 / newpage 384,254 |
+| 5. VACUUM with open transaction | 184 MB | 116 MB | | not yet removable 200,000 → 200,000 removed after kill |
+| 6. After autovacuum | 184 MB | 116 MB | 0 | 12:20:34 Sydney, autovacuum_count 4 |
+| 7. After VACUUM FULL | 123 MB | 58 MB | 0 | filenode 18103 → 18281, free_pct 0.3 |
 | 8-1. ff100 UPDATE | 129 MB | 58 MB | 100,000 | hot 271 / newpage 99,729 |
 | 8-2. ff90 + VACUUM FULL | 137 MB | 58 MB | 0 | |
-| 8-2. ff90 쏠린 행 | 143 MB | 58 MB | 100,000 | hot 11,513 / newpage 88,487 |
-| 8-3. ff90 흩어진 행 | 143 MB | 58 MB | 50,000 | hot 49,997 / newpage 3 |
-| 9. FREEZE 전/후 | | | | xid_age 117 → 0, 15만 행 동결, WAL 79 MB |
+| 8-2. ff90 clustered rows | 143 MB | 58 MB | 100,000 | hot 11,513 / newpage 88,487 |
+| 8-3. ff90 scattered rows | 143 MB | 58 MB | 50,000 | hot 49,997 / newpage 3 |
+| 9. Before/after FREEZE | | | | xid_age 117 → 0, 150K rows frozen, 79 MB WAL |
 
-## 핵심 정리
+## Key Takeaways
 
-| 개념 | 한 줄 요약 |
+| Concept | One-line summary |
 |---|---|
-| MVCC | UPDATE/DELETE는 옛 버전을 남기고, 각 세션은 스냅샷에 맞는 버전을 본다. 롤백은 행을 되돌리지 않는다 |
-| dead tuple | 아무도 볼 수 없게 된 옛 버전. 정리 전까지 공간을 차지하고 커밋 안 된 UPDATE도 남긴다 |
-| 힌트 비트 | 커밋 후 처음 읽는 쿼리가 기록. SELECT도 페이지를 dirty로 만들 수 있다 |
-| page pruning | 꽉 찬 페이지를 읽을 때 dead tuple 데이터를 즉석 정리. 슬롯은 DEAD로 남는다 |
-| VACUUM | 인덱스 항목을 지우고 슬롯을 회수해 공간을 재사용 가능하게 만든다. 파일 크기는 줄지 않는다 |
-| 인덱스 블로트 | non-HOT UPDATE가 페이지 분할을 일으킨다. VACUUM 후에도 크기는 그대로 |
-| 오래 열린 트랜잭션 | 읽기만 해도 스냅샷으로 VACUUM을 막는다. 슬롯과 2PC도 확인 |
-| autovacuum | `threshold + scale_factor × reltuples`. 큰 테이블은 scale_factor를 낮춘다 |
-| VACUUM FULL | 테이블과 인덱스를 새로 써서 줄인다. AccessExclusiveLock 줄서기와 추가 디스크 주의 |
-| HOT | 인덱스 컬럼 값이 그대로이고 같은 페이지에 공간이 있으면 인덱스 갱신 없이 업데이트 |
-| fillfactor | 흩어진 갱신에 효과가 크다. 같은 행 집합의 반복 갱신은 쏠림으로 효과가 떨어진다 |
-| FREEZE | 32비트 순환 XID에서 오래된 행을 숫자 비교에서 빼는 플래그. 대신 WAL과 I/O 비용 |
+| MVCC | UPDATE/DELETE leave old versions; each session sees the version matching its snapshot. Rollback does not undo rows |
+| Dead tuple | An old version nobody can see. Takes space until cleaned; uncommitted UPDATEs leave them too |
+| Hint bits | Set by the first query after commit. A SELECT can dirty pages |
+| Page pruning | Cleans dead tuple data on the fly when reading a full page. Slots remain as DEAD |
+| VACUUM | Removes index entries and reclaims slots so space is reusable. File size does not shrink |
+| Index bloat | Non-HOT UPDATEs cause page splits. Size stays after VACUUM |
+| Long-open transaction | Even read-only, its snapshot blocks VACUUM. Check slots and 2PC too |
+| Autovacuum | `threshold + scale_factor × reltuples`. Lower scale_factor for large tables |
+| VACUUM FULL | Rewrites table and indexes to shrink them. Watch the AccessExclusiveLock queue and extra disk |
+| HOT | If no indexed column value changes and the same page has room, update without touching indexes |
+| fillfactor | Works best for scattered updates. Repeated updates to the same row set cluster them and weaken the effect |
+| FREEZE | A flag that removes old rows from numeric comparison in the 32-bit circular XID space, paid for in WAL and I/O |

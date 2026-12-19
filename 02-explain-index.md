@@ -1,29 +1,29 @@
-# 시나리오 2: EXPLAIN 분석과 인덱스로 실행 계획 개선
+# Scenario 2: Improving Execution Plans with EXPLAIN and Indexes
 
-시나리오 1에서 찾은 느린 쿼리(`SELECT * FROM orders WHERE customer_id = $1`)의 실행 계획을 `EXPLAIN`으로 분석하고, 인덱스를 만들어 개선한 뒤 같은 워크로드로 전후를 비교합니다.
-이어서 플래너가 인덱스를 쓰거나 안 쓰는 조건, 컬럼 가공, 복합 인덱스, 커버링 인덱스(Index Only Scan)와 visibility map까지 확인합니다.
+A hands-on lab that takes the slow query found in Scenario 1 (`SELECT * FROM orders WHERE customer_id = $1`), analyzes its execution plan with `EXPLAIN`, fixes it with an index, and compares before and after using the same workload.
+It then explores when the planner does or does not use an index, the effect of transforming a column, composite indexes, and covering indexes (Index Only Scan) together with the visibility map.
 
-## 실습 환경
+## Lab Environment
 
-| 항목 | 값 |
+| Item | Value |
 |---|---|
 | PostgreSQL | 17.6 |
-| 실행 방식 | 로컬 Docker로 띄운 Supabase PostgreSQL 컨테이너 |
-| 슈퍼유저 | `supabase_admin` |
-| 실습 사용자 | `postgres` (`orders` 테이블 소유자) |
-| 실습 DB | `lab` |
-| 테이블 | `orders` (시나리오 1에서 만든 200만 행, `customer_id` 인덱스 없음) |
-| 작업 디렉터리 | 컨테이너의 `/tmp` (`fast.sql`, `slow.sql` 그대로 사용) |
+| Setup | Supabase PostgreSQL container running in local Docker |
+| Superuser | `supabase_admin` |
+| Lab user | `postgres` (owner of the `orders` table) |
+| Lab database | `lab` |
+| Table | `orders` (2 million rows from Scenario 1, no index on `customer_id`) |
+| Working directory | `/tmp` in the container (reusing `fast.sql` and `slow.sql`) |
 
-> **이번 시나리오의 원칙**
-> 전후 비교가 공정하도록 pgbench는 **전후 모두 `-c 4 -T 30`** 으로 같은 값을 씁니다.
-> (시나리오 1에서는 `slow.sql`을 `-c 2`로 돌렸습니다.)
+> **Ground rule for this scenario**
+> To keep the comparison fair, pgbench uses **`-c 4 -T 30` both before and after** the index.
+> (Scenario 1 ran `slow.sql` with `-c 2`.)
 
-> **용어:** PostgreSQL에서는 옵티마이저를 보통 **플래너(planner)** 라고 부릅니다. 비용(cost)을 계산해서 가장 싼 실행 계획을 고릅니다.
+> **Terminology:** In PostgreSQL the optimizer is usually called the **planner**. It estimates costs and picks the cheapest execution plan.
 
 ---
 
-## 0. 시작 상태 확인
+## 0. Check the Starting State
 
 ```bash
 docker exec -it <container> bash
@@ -38,7 +38,7 @@ SELECT pg_size_pretty(pg_relation_size('orders'))       AS table_size,
 SELECT tableowner FROM pg_tables WHERE tablename = 'orders';
 ```
 
-실행 결과:
+Output:
 
 ```
 Indexes:
@@ -55,29 +55,29 @@ Indexes:
 (1 row)
 ```
 
-- 인덱스는 `orders_pkey`뿐입니다. `customer_id` 인덱스가 없는 시작 상태입니다.
-- 테이블 123 MB는 8 KB 블록 약 15,700개입니다.
-- 소유자가 `postgres`라서 `postgres`로 바로 인덱스를 만들 수 있습니다. (인덱스는 테이블 소유자만 만들 수 있습니다.)
+- The only index is `orders_pkey`. This is the intended starting state with no index on `customer_id`.
+- 123 MB is roughly 15,700 blocks of 8 KB.
+- The owner is `postgres`, so `postgres` can create indexes directly. (Only the table owner can create an index.)
 
-> **참고: FROM 없는 SELECT**
-> PostgreSQL은 `FROM` 없는 `SELECT`를 허용하며 결과는 한 행입니다.
-> `pg_relation_size('orders')`는 테이블 이름을 인자로 받습니다. `'orders'`가 `regclass`(테이블 OID)로 바뀌어 함수에 전달되고, 함수는 행을 읽지 않고 파일 크기만 확인합니다.
-> 실제로 행을 읽는 것은 `(SELECT count(*) FROM orders)` 스칼라 서브쿼리뿐입니다.
+> **Note: SELECT without FROM**
+> PostgreSQL allows `SELECT` without `FROM`; the result is a single row.
+> `pg_relation_size('orders')` takes the table name as an argument. `'orders'` is converted to `regclass` (the table OID), and the function checks the file size without reading any rows.
+> Only the scalar subquery `(SELECT count(*) FROM orders)` actually reads rows.
 
-실행 시간을 같이 보려면 `\timing on`을 켭니다. psql을 새로 열 때마다 꺼지므로, 항상 켜두려면 `~/.psqlrc`에 넣습니다.
+Turn on `\timing on` to see elapsed times. It resets every time psql starts; add it to `~/.psqlrc` to keep it on.
 
 ---
 
-## 1. EXPLAIN: 예상 계획 읽기
+## 1. EXPLAIN: Reading the Estimated Plan
 
-`EXPLAIN`은 쿼리를 **실행하지 않고** 플래너가 고른 계획과 예상 비용만 보여줍니다.
+`EXPLAIN` shows the plan and estimated cost **without executing** the query.
 
 ```sql
 EXPLAIN
 SELECT * FROM orders WHERE customer_id = 12345;
 ```
 
-실행 결과:
+Output:
 
 ```
                                 QUERY PLAN                                
@@ -91,29 +91,29 @@ SELECT * FROM orders WHERE customer_id = 12345;
 Time: 1.733 ms
 ```
 
-| 항목 | 의미 |
+| Item | Meaning |
 |---|---|
-| `cost=A..B` | A: 첫 행을 내기까지의 비용, B: 전체 완료 비용 (상대값이며 ms가 아님) |
-| `rows` | 이 노드가 내보낼 것으로 **예상한** 행 수 |
-| `width` | 행 하나의 예상 평균 바이트 |
-| `Gather` / `Workers Planned` | 병렬 쿼리. 워커들이 테이블을 나눠 읽고 Gather가 합침 |
-| `Filter` | 읽은 뒤에 조건으로 걸러냄 (인덱스로 찾은 것이 아님) |
+| `cost=A..B` | A: cost to return the first row, B: total cost (relative units, not ms) |
+| `rows` | **Estimated** number of rows this node returns |
+| `width` | Estimated average row size in bytes |
+| `Gather` / `Workers Planned` | Parallel query. Workers split the table and Gather combines their results |
+| `Filter` | Rows are discarded after being read (not located via an index) |
 
-이번 결과의 숫자:
+The numbers in this output:
 
-- 워커 노드 `rows=9`: 프로세스 하나의 예상 행 수입니다. 워커 2개에 리더도 일부를 맡아서 21 ÷ 2.4 ≈ 9가 됩니다.
-- Gather `rows=21`: 전체 예상 행 수입니다. 고객당 평균 약 20행과 맞습니다.
-- Gather 시작 비용 1000은 워커를 띄우는 비용(`parallel_setup_cost`)입니다.
-- 전체 비용 27,147.77 = 26,145.67(스캔) + 1,000(워커 시작) + 2.1(행 21개 × `parallel_tuple_cost` 0.1)
-- `Time: 1.733 ms`는 계획을 세우고 응답받기까지의 시간입니다. 쿼리는 실행되지 않았으므로 예상 실행 시간이 아닙니다.
+- Worker node `rows=9`: estimated rows per process. With 2 workers plus the leader doing part of the work, 21 ÷ 2.4 ≈ 9.
+- Gather `rows=21`: total estimated rows, matching the average of about 20 rows per customer.
+- The Gather startup cost of 1000 is the cost of launching workers (`parallel_setup_cost`).
+- Total cost 27,147.77 = 26,145.67 (scan) + 1,000 (worker startup) + 2.1 (21 rows × `parallel_tuple_cost` 0.1)
+- `Time: 1.733 ms` is the time to plan and return the result. The query was not executed, so this is not an estimated execution time.
 
-계획은 **안쪽(들여쓰기 깊은 쪽)부터 실행**되어 바깥으로 올라옵니다.
+A plan **executes from the innermost (most indented) node** outward.
 
 ---
 
-## 2. EXPLAIN ANALYZE: 실제 실행 결과 보기
+## 2. EXPLAIN ANALYZE: Seeing the Actual Execution
 
-`ANALYZE`는 쿼리를 **실제로 실행**하고 예상과 실제를 나란히 보여줍니다. `BUFFERS`는 읽은 블록 수를 보여줍니다. (PG 17까지는 `BUFFERS`를 직접 써야 나옵니다.)
+`ANALYZE` **actually runs** the query and shows estimates next to actuals. `BUFFERS` shows the number of blocks read. (Up to PG 17, `BUFFERS` must be specified explicitly.)
 
 ```sql
 EXPLAIN (ANALYZE, BUFFERS)
@@ -122,7 +122,7 @@ SELECT * FROM orders WHERE customer_id = 12345;
 SELECT relpages FROM pg_class WHERE relname = 'orders';
 ```
 
-실행 결과:
+Output:
 
 ```
                                                       QUERY PLAN                                                      
@@ -145,22 +145,22 @@ SELECT relpages FROM pg_class WHERE relname = 'orders';
 (1 row)
 ```
 
-| 항목 | 값 | 해석 |
+| Item | Value | Interpretation |
 |---|---|---|
-| 행 수: 예상 vs 실제 | 21 vs 21 | 통계가 정확함. 플래너 판단의 문제가 아님 |
-| `rows=7 loops=3` | 7 × 3 = 21 | `actual` 값은 loop 1회당 평균. 리더 + 워커 2개 |
-| `Rows Removed by Filter` | 666,660 × 3 ≈ 200만 | 21행을 찾으려고 거의 200만 행을 읽고 버림 |
-| `Buffers: shared hit` | 15,729 | `relpages`와 **정확히 같음**. 테이블 블록 전부를 읽음 |
-| read | 없음 | 모두 공유 버퍼에서 읽음. 디스크 I/O 없이 CPU로만 114 ms |
-| `actual time=17.410..` (Gather) | 17 ms | 첫 행까지의 시간. 워커를 띄우는 시간 포함 |
+| Rows: estimated vs actual | 21 vs 21 | Statistics are accurate; the planner is not misjudging |
+| `rows=7 loops=3` | 7 × 3 = 21 | `actual` values are per-loop averages. Leader + 2 workers |
+| `Rows Removed by Filter` | 666,660 × 3 ≈ 2 million | Nearly 2 million rows read and discarded to find 21 |
+| `Buffers: shared hit` | 15,729 | **Exactly** equal to `relpages`. Every block of the table was read |
+| read | none | Everything came from shared buffers. 114 ms of pure CPU, no disk I/O |
+| `actual time=17.410..` (Gather) | 17 ms | Time to the first row, including worker startup |
 
-데이터가 전부 메모리에 있어도 느립니다. 원인은 I/O가 아니라 **읽는 양** 자체입니다.
+The query is slow even with all data in memory. The cause is not I/O but the **amount of data read**.
 
-> `EXPLAIN ANALYZE`는 노드마다 시간을 재는 오버헤드가 있고 단발 실행이라 편차도 큽니다. 공정한 비교는 3번과 6번의 `pg_stat_statements`로 합니다.
+> `EXPLAIN ANALYZE` adds per-node timing overhead, and a single run varies a lot. Fair comparisons use `pg_stat_statements` in steps 3 and 6.
 
-### UPDATE를 EXPLAIN ANALYZE 할 때
+### EXPLAIN ANALYZE on an UPDATE
 
-`EXPLAIN ANALYZE`는 진짜로 실행하므로, 데이터 변경 쿼리는 트랜잭션 안에서 하고 되돌립니다.
+Because `EXPLAIN ANALYZE` really executes the statement, run data-modifying queries inside a transaction and roll back.
 
 ```sql
 BEGIN;
@@ -168,7 +168,7 @@ EXPLAIN (ANALYZE, BUFFERS) UPDATE orders SET status = 'PAID' WHERE customer_id =
 ROLLBACK;
 ```
 
-실행 결과:
+Output:
 
 ```
  Update on orders  (cost=0.00..40729.00 rows=0 width=0) (actual time=105.070..105.072 rows=0 loops=1)
@@ -182,26 +182,26 @@ ROLLBACK;
  Execution Time: 105.312 ms
 ```
 
-- **병렬이 아닙니다.** PostgreSQL은 `UPDATE`/`DELETE`에 병렬 계획을 쓰지 않습니다. 그래서 `Rows Removed by Filter`가 정확히 2,000,000 − 21 = 1,999,979로 나옵니다. 비병렬 Seq Scan의 cost는 40,729입니다.
-- `Update` 노드의 `rows=0`: `RETURNING`이 없어서 위로 내보내는 행이 없다는 뜻입니다. 갱신 대상은 아래 `Seq Scan`의 21행입니다.
-- Update의 Buffers가 Seq Scan보다 많습니다. 차이(hit 133, read 39, dirtied 44)는 갱신 작업분입니다. PostgreSQL의 `UPDATE`는 행을 덮어쓰지 않고 **새 버전을 쓰고** 옛 버전에 삭제 표시만 합니다. 새 버전을 쓴 블록, 인덱스 블록, free space map 등이 바뀝니다.
-- `ROLLBACK`해도 새로 쓴 행 버전은 dead tuple로 남습니다. 이 흔적이 8-2에서 다시 등장합니다.
+- **It is not parallel.** PostgreSQL does not use parallel plans for `UPDATE`/`DELETE`. That is why `Rows Removed by Filter` is exactly 2,000,000 − 21 = 1,999,979. The non-parallel Seq Scan cost is 40,729.
+- `rows=0` on the `Update` node means no rows are passed up because there is no `RETURNING`. The 21 rows found by the `Seq Scan` below are the ones updated.
+- The Update node reads more buffers than the Seq Scan. The difference (hit 133, read 39, dirtied 44) is the update work. A PostgreSQL `UPDATE` does not overwrite rows; it **writes a new row version** and marks the old one as deleted. Blocks receiving new versions, index blocks, the free space map, and so on are modified.
+- Even after `ROLLBACK`, the new row versions remain as dead tuples. This leftover comes back in step 8-2.
 
-### 결과 기록 (인덱스 전)
+### Record (before the index)
 
-| 항목 | 값 |
+| Item | Value |
 |---|---|
-| 스캔 방식 | Parallel Seq Scan (워커 2개) |
+| Scan type | Parallel Seq Scan (2 workers) |
 | Execution Time | 114.111 ms |
 | Buffers (hit + read) | 15,729 (hit 15,729 / read 0) |
 | Rows Removed by Filter (× loops) | 666,660 × 3 ≈ 2,000,000 |
 
 ---
 
-## 3. 인덱스 생성 전 기준 워크로드
+## 3. Baseline Workload Before the Index
 
 ```sql
-SELECT pg_stat_statements_reset();   -- 시나리오 1의 GRANT 덕분에 postgres로 가능
+SELECT pg_stat_statements_reset();   -- works as postgres thanks to the GRANT in Scenario 1
 ```
 
 ```bash
@@ -209,7 +209,7 @@ cd /tmp
 pgbench -U postgres -n -c 4 -T 30 -f slow.sql lab | tee slow_before.txt
 ```
 
-실행 결과:
+Output:
 
 ```
 number of clients: 4
@@ -221,15 +221,15 @@ initial connection time = 17.715 ms
 tps = 36.881324 (without initial connection time)
 ```
 
-시나리오 1(`-c 2`)과 비교:
+Compared with Scenario 1 (`-c 2`):
 
-| 항목 | 시나리오 1 (`-c 2`) | 이번 (`-c 4`) |
+| Item | Scenario 1 (`-c 2`) | This run (`-c 4`) |
 |---|---|---|
-| 처리 건수 | 993 | 1,111 |
+| Transactions | 993 | 1,111 |
 | tps | 33.0 | 36.9 |
-| 평균 지연 | 60.5 ms | 108.5 ms |
+| Average latency | 60.5 ms | 108.5 ms |
 
-클라이언트를 2배로 늘렸는데 처리량은 약 12%만 늘고 지연은 거의 2배가 되었습니다. **이미 CPU가 한계**입니다. 쿼리 하나가 프로세스 3개(리더 + 워커 2개)를 쓰므로 클라이언트 4개면 최대 12개 프로세스가 CPU를 나눠 씁니다.
+Doubling the clients raised throughput by only about 12% while latency nearly doubled. **The CPU is already saturated.** Each query uses 3 processes (leader + 2 workers), so 4 clients means up to 12 processes competing for CPU.
 
 ```sql
 SELECT calls,
@@ -245,7 +245,7 @@ WHERE query LIKE '%customer_id%'
 ORDER BY total_exec_time DESC;
 ```
 
-실행 결과:
+Output:
 
 ```
  calls | mean_ms | total_ms | rows  | shared_blks_hit | shared_blks_read | read_ms |                    query                    
@@ -254,19 +254,19 @@ ORDER BY total_exec_time DESC;
 (1 row)
 ```
 
-| 항목 | 값 | 해석 |
+| Item | Value | Interpretation |
 |---|---|---|
-| mean_ms | 107.40 | pgbench 지연(108.46 ms)과 약 1 ms 차이. 서버 실행 시간이 거의 전부 |
-| total_ms | 119,323 | 4 클라이언트 × 30초 = 120,000 ms. 30초 내내 4개 세션 모두 실행 중 |
-| rows / calls | ≈ 19.9 | 고객당 평균 약 20행 |
-| shared_blks_hit / calls | 17,474,919 ÷ 1,111 = **15,729** | 매번 테이블 전체를 읽음 |
-| shared_blks_read | 0 | 모두 메모리에서 읽음 |
+| mean_ms | 107.40 | About 1 ms below pgbench latency (108.46 ms). Server execution is almost all of it |
+| total_ms | 119,323 | 4 clients × 30 s = 120,000 ms. All 4 sessions were executing the whole time |
+| rows / calls | ≈ 19.9 | About 20 rows per customer |
+| shared_blks_hit / calls | 17,474,919 ÷ 1,111 = **15,729** | The whole table was read on every call |
+| shared_blks_read | 0 | Everything was read from memory |
 
-**20행을 돌려주려고 매번 15,729블록(123 MB)을 읽고 있습니다.**
+**Every call reads 15,729 blocks (123 MB) to return 20 rows.**
 
 ---
 
-## 4. 인덱스 생성
+## 4. Create the Index
 
 ```sql
 CREATE INDEX CONCURRENTLY idx_orders_customer_id ON orders (customer_id);
@@ -275,7 +275,7 @@ SELECT indexrelid::regclass, indisvalid
 FROM pg_index WHERE indrelid = 'orders'::regclass;
 ```
 
-실행 결과:
+Output:
 
 ```
 CREATE INDEX
@@ -290,30 +290,30 @@ CREATE INDEX
  idx_orders_customer_id | t
 ```
 
-- `CONCURRENTLY`는 테이블 쓰기를 막지 않고 인덱스를 만듭니다. 대신 더 오래 걸리고 트랜잭션 블록 안에서는 실행할 수 없습니다. 일반 `CREATE INDEX`는 빌드 중 쓰기를 막습니다. (시나리오 3에서 다룸)
-- `indisvalid = f`이면 `CONCURRENTLY` 빌드가 중간에 실패한 것입니다. `DROP INDEX` 후 다시 만듭니다.
-- 일반 컬럼의 B-tree 인덱스는 따로 `ANALYZE`할 필요가 없습니다. (표현식 인덱스는 예외, 7-3 참고)
+- `CONCURRENTLY` builds the index without blocking writes to the table. It takes longer and cannot run inside a transaction block. A plain `CREATE INDEX` blocks writes during the build. (Covered in Scenario 3.)
+- If `indisvalid = f`, a `CONCURRENTLY` build failed partway. Drop the index and recreate it.
+- A B-tree index on a plain column needs no separate `ANALYZE`. (Expression indexes are the exception; see 7-3.)
 
-### 인덱스 크기: 왜 15 MB인가
+### Index size: why only 15 MB?
 
-| 인덱스 | 컬럼 | 크기 |
+| Index | Column | Size |
 |---|---|---|
-| `orders_pkey` | `order_id` (bigint, 고유) | 43 MB |
-| `idx_orders_customer_id` | `customer_id` (int, 중복 많음) | 15 MB |
+| `orders_pkey` | `order_id` (bigint, unique) | 43 MB |
+| `idx_orders_customer_id` | `customer_id` (int, many duplicates) | 15 MB |
 
-int와 bigint의 차이 때문이 아닙니다. B-tree 항목은 정렬(alignment) 때문에 둘 다 16바이트입니다.
-차이는 **B-tree 중복 제거(deduplication)** 때문입니다. PostgreSQL 13부터 기본으로 켜져 있으며, 같은 키 값은 한 번만 저장하고 뒤에 행 위치(TID) 목록(posting list)을 붙입니다. `customer_id`는 약 10만 종류 값이 평균 20번씩 반복되므로 크게 줄어듭니다.
+It is not because int is smaller than bigint. Due to alignment, a B-tree entry takes 16 bytes either way.
+The difference comes from **B-tree deduplication**, enabled by default since PostgreSQL 13. Each key value is stored once, followed by a list of row locations (TIDs) called a posting list. `customer_id` has about 100,000 distinct values, each repeated about 20 times, so the index shrinks a lot.
 
 ---
 
-## 5. 인덱스 생성 후 실행 계획
+## 5. Execution Plan After the Index
 
 ```sql
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT * FROM orders WHERE customer_id = 12345;
 ```
 
-실행 결과:
+Output:
 
 ```
                                                            QUERY PLAN                                                            
@@ -334,36 +334,36 @@ SELECT * FROM orders WHERE customer_id = 12345;
 (13 rows)
 ```
 
-1. **Bitmap Index Scan**: 인덱스에서 21행의 위치를 찾습니다. 인덱스 블록 3개(루트 → 중간 → 리프, 트리 높이 3)
-2. **Bitmap Heap Scan**: 위치를 블록 순서로 정렬해서 테이블을 방문합니다.
-   - `Heap Blocks: exact=21`: 21행이 모두 서로 다른 블록에 있습니다. `customer_id`를 랜덤으로 넣어서 한 고객의 주문이 흩어져 있기 때문입니다.
-   - `Recheck Cond`: 비트맵이 블록 단위로 뭉개졌을(lossy) 때 조건을 다시 검사하기 위한 표시입니다. 지금은 `exact`라 실제 재검사는 없습니다.
+1. **Bitmap Index Scan**: finds the locations of the 21 rows in the index. 3 index blocks (root → internal → leaf; tree height 3).
+2. **Bitmap Heap Scan**: sorts those locations by block number and visits the table.
+   - `Heap Blocks: exact=21`: all 21 rows are in different blocks, because `customer_id` was generated randomly and each customer's orders are scattered.
+   - `Recheck Cond`: shown so conditions can be rechecked if the bitmap becomes lossy (block-level). Here it is `exact`, so no actual recheck happens.
 
-부모 노드의 Buffers에는 자식 노드 것이 포함됩니다.
+A parent node's Buffers include those of its children.
 
-| 구분 | 블록 수 |
+| Part | Blocks |
 |---|---|
-| 인덱스 (자식) | hit 3 |
-| 테이블 (부모 − 자식) | hit 18 + read 3 = 21 |
-| 합계 | **24** |
+| Index (child) | hit 3 |
+| Table (parent − child) | hit 18 + read 3 = 21 |
+| Total | **24** |
 
-- `Filter`가 `Index Cond`로 바뀌었습니다. (읽고 버리기 → 찾아가기)
-- 전체 cost가 86.55라서 워커를 띄우는 비용(1000)이 더 비쌉니다. 병렬 워커도 사라졌습니다.
-- `Planning: Buffers`는 새 인덱스 정보를 카탈로그에서 처음 읽은 비용입니다. 다시 실행하면 줄어듭니다.
+- `Filter` became `Index Cond`. (Read and discard → go straight to the rows.)
+- The total cost is 86.55, cheaper than launching workers (1000), so the parallel workers are gone too.
+- `Planning: Buffers` is the cost of reading the new index's catalog entries for the first time. It shrinks on the next run.
 
-### 결과 기록
+### Record
 
-| 항목 | 인덱스 전 | 인덱스 후 | 변화 |
+| Item | Before index | After index | Change |
 |---|---|---|---|
-| 스캔 방식 | Parallel Seq Scan (워커 2개) | Bitmap Heap Scan + Bitmap Index Scan | |
-| cost | 27,147.77 | 86.55 | 약 1/314 |
-| Execution Time | 114.111 ms | 1.185 ms | 약 96배 빨라짐 |
-| Buffers (합계) | 15,729 | 24 | 약 1/655 |
-| Rows Removed by Filter | 약 2,000,000 | 없음 | |
+| Scan type | Parallel Seq Scan (2 workers) | Bitmap Heap Scan + Bitmap Index Scan | |
+| cost | 27,147.77 | 86.55 | ~1/314 |
+| Execution Time | 114.111 ms | 1.185 ms | ~96× faster |
+| Buffers (total) | 15,729 | 24 | ~1/655 |
+| Rows Removed by Filter | ~2,000,000 | none | |
 
 ---
 
-## 6. 같은 워크로드로 전후 비교
+## 6. Before/After Comparison with the Same Workload
 
 ```sql
 SELECT pg_stat_statements_reset();
@@ -373,7 +373,7 @@ SELECT pg_stat_statements_reset();
 pgbench -U postgres -n -c 4 -T 30 -f slow.sql lab | tee slow_after.txt
 ```
 
-실행 결과:
+Output:
 
 ```
 number of clients: 4
@@ -385,23 +385,23 @@ initial connection time = 27.726 ms
 tps = 26232.784319 (without initial connection time)
 ```
 
-| 항목 | 인덱스 전 | 인덱스 후 | 변화 |
+| Item | Before index | After index | Change |
 |---|---|---|---|
-| 처리 건수 (30초) | 1,111 | 786,261 | 약 708배 |
-| tps | 36.88 | 26,232.78 | 약 711배 |
-| 평균 지연 | 108.456 ms | 0.152 ms | 약 1/713 |
-| shared_blks_hit / calls | 15,729 | (미기록, 5번 기준 약 24 예상) | |
+| Transactions (30 s) | 1,111 | 786,261 | ~708× |
+| tps | 36.88 | 26,232.78 | ~711× |
+| Average latency | 108.456 ms | 0.152 ms | ~1/713 |
+| shared_blks_hit / calls | 15,729 | (not recorded; ~24 expected from step 5) | |
 
-> 인덱스 후 `pg_stat_statements` 조회 결과는 이번 실습에서 기록하지 못했습니다.
+> The `pg_stat_statements` output after the index was not recorded in this lab run.
 
-- `EXPLAIN ANALYZE` 단발 실행에서는 약 96배였는데 워크로드로는 700배 이상입니다. 인덱스 전에는 쿼리 하나가 CPU를 프로세스 3개분씩 쓰면서 4개 클라이언트가 CPU를 두고 경쟁했는데, 그 경쟁이 사라졌기 때문입니다.
-- 시나리오 1의 `fast.sql`(PK 조회, 약 43,868 tps, 0.091 ms)보다는 느립니다. PK 조회는 1행을 찾지만 이 쿼리는 20행을 찾으려고 블록 약 24개를 읽기 때문입니다.
+- A single `EXPLAIN ANALYZE` run showed about 96×, but the workload shows over 700×. Before the index, each query used 3 processes' worth of CPU and the 4 clients competed for CPU; that contention is gone.
+- It is still slower than Scenario 1's `fast.sql` (PK lookup, ~43,868 tps, 0.091 ms). A PK lookup finds 1 row, while this query reads about 24 blocks to find 20 rows.
 
 ---
 
-## 7. 플래너는 언제 인덱스를 안 쓰는가
+## 7. When Does the Planner Not Use an Index?
 
-### 7-1. 선택도(가져오는 비율)에 따른 변화
+### 7-1. Effect of selectivity (fraction of rows returned)
 
 ```sql
 EXPLAIN SELECT * FROM orders WHERE customer_id < 10;
@@ -411,7 +411,7 @@ EXPLAIN SELECT * FROM orders WHERE customer_id < 70000;
 EXPLAIN SELECT * FROM orders WHERE customer_id < 90000;
 ```
 
-실행 결과 (요약):
+Output (summary):
 
 ```
  Bitmap Heap Scan on orders  (cost=5.95..723.26 rows=196 width=32)              -- < 10
@@ -421,7 +421,7 @@ EXPLAIN SELECT * FROM orders WHERE customer_id < 90000;
  Seq Scan on orders  (cost=0.00..40729.00 rows=1795840 width=32)                -- < 90000
 ```
 
-| 조건 | 예상 rows | 비율 | 스캔 방식 | cost |
+| Condition | Estimated rows | Fraction | Scan type | cost |
 |---|---|---|---|---|
 | `< 10` | 196 | 0.01% | Bitmap Heap Scan | 723 |
 | `< 1000` | 19,568 | 1% | Bitmap Heap Scan | 17,036 |
@@ -429,15 +429,15 @@ EXPLAIN SELECT * FROM orders WHERE customer_id < 90000;
 | `< 70000` | 1,393,227 | 70% | **Seq Scan** | 40,729 |
 | `< 90000` | 1,795,840 | 90% | **Seq Scan** | 40,729 |
 
-- 처음 예상은 "50%면 Seq Scan"이었지만, 실제로는 50%에서도 Bitmap Heap Scan이었습니다. **전환점은 50%와 70% 사이**입니다.
-- Seq Scan의 cost는 조건과 상관없이 **항상 40,729**입니다. 블록 15,729개를 다 읽고 200만 행 전부에 조건을 검사하기 때문입니다. (2번 `UPDATE` 계획의 값과 같음)
-- Bitmap Heap Scan은 가져오는 행이 많을수록 cost가 올라갑니다. 평평한 선(Seq Scan)과 올라가는 선(Bitmap)이 만나는 지점이 전환점입니다.
-- Bitmap Heap Scan은 위치를 블록 순서로 정렬해서 읽으므로, 비율이 커져도 랜덤 I/O가 폭발하지 않아 꽤 높은 비율까지 버팁니다.
-- 병렬 Seq Scan이 선택되지 않는 이유: 100만 행 이상을 Gather로 넘기는 비용(행당 0.1)이 병렬로 아끼는 비용보다 큽니다.
+- The initial expectation was "Seq Scan at 50%", but the planner still chose a Bitmap Heap Scan at 50%. **The switch-over point is between 50% and 70%.**
+- The Seq Scan cost is **always 40,729** regardless of the condition. It reads all 15,729 blocks and checks the condition on all 2 million rows. (Same value as the `UPDATE` plan in step 2.)
+- The Bitmap Heap Scan cost rises as more rows are returned. The point where the flat line (Seq Scan) meets the rising line (Bitmap) is the switch-over.
+- Because a Bitmap Heap Scan reads blocks in physical order, random I/O does not explode as the fraction grows, so it holds up to a fairly high fraction.
+- Why no Parallel Seq Scan: passing over a million rows through Gather (0.1 per row) costs more than parallelism saves.
 
-### 7-2. 플래너 판단 검증: 강제로 다른 계획을 쓰게 하기
+### 7-2. Verifying the planner: forcing a different plan
 
-`enable_*` 설정으로 특정 스캔 방식을 끄면 플래너가 두 번째로 싼 계획을 고릅니다. `SET`은 현재 세션에만 적용됩니다. 캐시 영향을 줄이려고 각각 두 번씩 실행하고 **두 번째 실행끼리** 비교합니다.
+Turning off a scan type with `enable_*` makes the planner pick the next-cheapest plan. `SET` applies to the current session only. To reduce cache effects, run each twice and **compare the second runs**.
 
 ```sql
 EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE customer_id < 70000;
@@ -449,7 +449,7 @@ EXPLAIN (ANALYZE, BUFFERS) SELECT * FROM orders WHERE customer_id < 70000;
 RESET enable_seqscan;
 ```
 
-실행 결과 (각각 두 번째 실행):
+Output (second run of each):
 
 ```
  Seq Scan on orders  (cost=0.00..40729.00 rows=1393227 width=32) (actual time=0.011..124.633 rows=1399817 loops=1)
@@ -473,32 +473,32 @@ RESET enable_seqscan;
  Execution Time: 249.475 ms
 ```
 
-| 항목 | Seq Scan (플래너 선택) | Bitmap Heap Scan (강제) |
+| Item | Seq Scan (planner's choice) | Bitmap Heap Scan (forced) |
 |---|---|---|
-| 예상 cost | 40,729 | 49,370 (1.21배) |
-| Execution Time | **173 ms** | 249 ms (1.44배) |
-| 첫 행까지 시간 | 0.011 ms | 41 ms |
-| Buffers 합계 | 15,729 | 17,087 (테이블 15,729 + 인덱스 1,358) |
-| 그중 read | 141 | 4,676 |
+| Estimated cost | 40,729 | 49,370 (1.21×) |
+| Execution Time | **173 ms** | 249 ms (1.44×) |
+| Time to first row | 0.011 ms | 41 ms |
+| Total buffers | 15,729 | 17,087 (table 15,729 + index 1,358) |
+| Of which read | 141 | 4,676 |
 
-- **플래너가 맞게 골랐습니다.** 예상 비율(1.21배)과 실제 비율(1.44배)의 크기는 다르지만 순서는 맞습니다. 플래너에게 필요한 것은 정확한 시간 예측이 아니라 순서를 맞게 매기는 것입니다.
-- **Bitmap은 시작이 느립니다.** 인덱스를 끝까지 읽어 비트맵을 다 만든 뒤에야 테이블을 읽기 시작합니다. `LIMIT`이 붙은 쿼리에서 이 차이가 더 크게 드러납니다.
-- **Bitmap은 캐시를 더 흔듭니다.** 인덱스 블록을 추가로 읽어 공유 버퍼를 놓고 경쟁하므로 read가 많습니다.
+- **The planner chose correctly.** The estimated ratio (1.21×) and actual ratio (1.44×) differ in size but agree in order. The planner does not need accurate time predictions, only the right ranking.
+- **Bitmap scans start slowly.** The whole index range must be read to build the bitmap before the table is touched. This matters more for queries with `LIMIT`.
+- **Bitmap scans disturb the cache more.** Reading extra index blocks competes for shared buffers, so there are more reads.
 
-> **주의: 끄는 대상을 정확히 고를 것**
-> 50% 조건에서 `enable_seqscan = off`로 실행하면 아무 변화가 없습니다. 원래부터 Seq Scan이 선택되지 않았기 때문입니다. 이때는 같은 Bitmap 계획이 두 번 실행되었고, 실행 시간(377 ms → 195 ms)의 차이는 캐시 상태 때문이었습니다.
-> 50%에서 Seq Scan과 비교하려면 `enable_bitmapscan = off`를 써야 합니다.
+> **Caution: turn off the right thing**
+> Running the 50% condition with `enable_seqscan = off` changes nothing, because a Seq Scan was not chosen in the first place. The same Bitmap plan simply ran twice, and the difference in execution time (377 ms → 195 ms) was due to cache state.
+> To compare against a Seq Scan at 50%, use `enable_bitmapscan = off`.
 
-> `enable_*` 설정은 실습과 원인 분석용입니다. 운영에서 문제 해결 수단으로 쓰지 않습니다.
+> `enable_*` settings are for experiments and root-cause analysis. Do not use them as a fix in production.
 
-### 7-3. 컬럼을 가공하면 인덱스를 못 탐
+### 7-3. Transforming the column prevents index use
 
 ```sql
 EXPLAIN SELECT * FROM orders WHERE customer_id + 0 = 12345;
 EXPLAIN SELECT * FROM orders WHERE customer_id::text = '12345';
 ```
 
-실행 결과:
+Output:
 
 ```
  Gather  (cost=1000.00..30229.00 rows=10000 width=32)
@@ -512,18 +512,18 @@ EXPLAIN SELECT * FROM orders WHERE customer_id::text = '12345';
          Filter: ((customer_id)::text = '12345'::text)
 ```
 
-인덱스는 `customer_id` 값 자체로 정렬되어 있어서, 컬럼에 연산이나 형변환을 하면 쓸 수 없습니다. 그리고 **예상 행 수도 틀어집니다.**
+The index is ordered by the raw `customer_id` value, so any arithmetic or cast on the column makes it unusable. **The row estimate also goes wrong.**
 
-| 쿼리 | 예상 rows | 실제 | 전체 cost |
+| Query | Estimated rows | Actual | Total cost |
 |---|---|---|---|
 | `customer_id = 12345` | 21 | 21 | 27,147 |
 | `customer_id + 0 = 12345` | **10,000** | 21 | 30,229 |
 | `customer_id::text = '12345'` | **10,000** | 21 | 32,312 |
 
-- 10,000 = 200만 × 0.5%. 표현식에는 통계가 없어서 "같다" 조건의 기본 선택도 0.5%를 적용합니다. 이런 쿼리가 조인 안에 있으면 틀린 행 수 때문에 조인 방식까지 잘못 고를 수 있습니다.
-- 200만 행마다 덧셈이나 형변환을 더 하므로 cost도 올라갑니다. 형변환이 덧셈보다 비쌉니다.
-- 해결: 조건은 **컬럼은 그대로 두고 상수 쪽을 맞추는** 형태로 씁니다.
-- 꼭 필요하면 **표현식 인덱스(expression index)** 를 만듭니다. 표현식을 괄호로 한 번 더 감싸야 하고, WHERE절에 같은 표현식이 있어야 쓰입니다. 만든 뒤 `ANALYZE`하면 그 표현식의 통계도 수집됩니다.
+- 10,000 = 2 million × 0.5%. There are no statistics for the expression, so the default equality selectivity of 0.5% is used. Inside a join, a wrong row estimate like this can lead to the wrong join method.
+- The extra addition or cast on 2 million rows raises the cost. A cast is more expensive than an addition.
+- Fix: **leave the column as is and adjust the constant side** of the condition.
+- If unavoidable, create an **expression index**. The expression must be wrapped in an extra pair of parentheses, and the WHERE clause must use the same expression. Running `ANALYZE` afterwards also collects statistics for the expression.
   ```sql
   CREATE INDEX idx_orders_cust_text ON orders ((customer_id::text));
   ANALYZE orders;
@@ -531,11 +531,11 @@ EXPLAIN SELECT * FROM orders WHERE customer_id::text = '12345';
 
 ---
 
-## 8. 복합 인덱스와 커버링 인덱스
+## 8. Composite and Covering Indexes
 
-### 8-1. 정렬까지 인덱스로 해결 (복합 인덱스)
+### 8-1. Letting the index handle sorting (composite index)
 
-"고객의 최근 주문 5건" 쿼리입니다.
+A "customer's 5 most recent orders" query:
 
 ```sql
 EXPLAIN (ANALYZE, BUFFERS)
@@ -546,7 +546,7 @@ ORDER BY created_at DESC
 LIMIT 5;
 ```
 
-복합 인덱스 전 실행 결과:
+Output before the composite index:
 
 ```
  Limit  (cost=86.90..86.91 rows=5 width=22) (actual time=0.457..0.460 rows=5 loops=1)
@@ -566,15 +566,15 @@ LIMIT 5;
  Execution Time: 0.521 ms
 ```
 
-- 5행이 필요한데 21행을 모두 읽고 정렬합니다. `Sort`는 입력을 끝까지 받아야 첫 행을 내보낼 수 있어서 `Limit`이 있어도 일찍 멈출 수 없습니다.
-- `top-N heapsort`: `LIMIT`이 있어서 전체를 정렬하지 않고 상위 5개만 힙에 유지합니다. LIMIT이 없으면 `quicksort`, `work_mem`을 넘으면 `external merge`(디스크 정렬)가 됩니다.
+- Only 5 rows are needed, but all 21 are read and sorted. A `Sort` must consume its entire input before emitting the first row, so `Limit` cannot stop early.
+- `top-N heapsort`: because of `LIMIT`, only the top 5 are kept in a heap instead of sorting everything. Without LIMIT it would be `quicksort`; exceeding `work_mem` would give `external merge` (on-disk sort).
 
 ```sql
 CREATE INDEX CONCURRENTLY idx_orders_cust_created
     ON orders (customer_id, created_at DESC);
 ```
 
-복합 인덱스 후 실행 결과:
+Output after the composite index:
 
 ```
  Limit  (cost=0.43..21.47 rows=5 width=22) (actual time=0.017..0.022 rows=5 loops=1)
@@ -591,21 +591,21 @@ CREATE INDEX CONCURRENTLY idx_orders_cust_created
  Execution Time: 0.068 ms
 ```
 
-| 항목 | 복합 인덱스 전 | 복합 인덱스 후 |
+| Item | Before composite index | After composite index |
 |---|---|---|
-| 계획 | Limit → Sort → Bitmap Heap Scan → Bitmap Index Scan | Limit → Index Scan |
-| Sort 노드 | top-N heapsort | **없음** |
-| 테이블에서 읽은 행 | 21 | **5** |
-| Buffers | 27 | 8 (인덱스 3 + 테이블 5) |
-| Execution Time | 0.521 ms | 0.068 ms (약 7.7배) |
+| Plan | Limit → Sort → Bitmap Heap Scan → Bitmap Index Scan | Limit → Index Scan |
+| Sort node | top-N heapsort | **none** |
+| Rows read from table | 21 | **5** |
+| Buffers | 27 | 8 (index 3 + table 5) |
+| Execution Time | 0.521 ms | 0.068 ms (~7.7×) |
 
-- 인덱스 안에서 같은 `customer_id` 항목들이 이미 `created_at DESC` 순서라 정렬이 필요 없습니다.
-- Index Scan은 행을 하나씩 위로 넘기므로, `Limit`이 5개를 받으면 멈춥니다.
-- Bitmap이 아니라 Index Scan을 골랐습니다. Bitmap은 블록 순서로 재정렬해서 인덱스의 정렬 순서를 잃기 때문입니다.
-- Limit의 cost: 0.43 + (88.79 − 0.43) × 5/21 ≈ **21.47**. 플래너가 "앞에서 일찍 멈출 수 있다"는 것을 비용에 반영합니다.
-- 고객당 약 20행이라 차이가 작지만, 고객당 행이 수만 건이면 차이가 크게 벌어집니다.
+- Within the index, entries for the same `customer_id` are already in `created_at DESC` order, so no sort is needed.
+- An Index Scan passes rows up one at a time, so it stops once `Limit` has received 5.
+- The planner chose an Index Scan, not a Bitmap scan, because a Bitmap scan reorders by block and loses the index order.
+- Limit cost: 0.43 + (88.79 − 0.43) × 5/21 ≈ **21.47**. The planner accounts for stopping early.
+- With about 20 rows per customer the gain is small; with tens of thousands of rows per customer it becomes large.
 
-**복합 인덱스는 앞 컬럼부터 써야 합니다.**
+**A composite index must be used from its leading column.**
 
 ```sql
 EXPLAIN SELECT * FROM orders
@@ -619,17 +619,17 @@ WHERE created_at > now() - interval '1 day';
          Filter: (created_at > (now() - '1 day'::interval))
 ```
 
-| 조건 | 복합 인덱스 `(customer_id, created_at)` 사용 |
+| Condition | Uses composite index `(customer_id, created_at)` |
 |---|---|
-| `customer_id = ?` | 가능 (앞 컬럼) |
-| `customer_id = ? AND created_at > ?` | 가능 |
-| `customer_id = ? ORDER BY created_at` | 가능 |
-| `created_at > ?` 만 | 불가 |
+| `customer_id = ?` | Yes (leading column) |
+| `customer_id = ? AND created_at > ?` | Yes |
+| `customer_id = ? ORDER BY created_at` | Yes |
+| `created_at > ?` only | No |
 
-복합 인덱스는 전화번호부처럼 `customer_id`로 먼저 정렬되고, 같은 `customer_id` 안에서만 `created_at` 순서입니다. "성은 모르고 이름만 아는 사람을 전화번호부에서 찾는" 것과 같습니다.
-(PostgreSQL 18의 B-tree skip scan은 앞 컬럼 값의 종류가 적을 때 이를 일부 해결하지만, 17.6에는 없고 `customer_id`처럼 10만 종류면 이득도 없습니다.)
+Like a phone book, the composite index is sorted by `customer_id` first, and by `created_at` only within each `customer_id`. It is like looking up someone in a phone book knowing only their first name.
+(PostgreSQL 18's B-tree skip scan partly addresses this when the leading column has few distinct values, but it is not in 17.6, and with ~100,000 distinct `customer_id` values it would not help.)
 
-### 8-2. 테이블을 안 보는 Index Only Scan (커버링 인덱스)
+### 8-2. Index Only Scan without touching the table (covering index)
 
 ```sql
 EXPLAIN (ANALYZE, BUFFERS)
@@ -638,7 +638,7 @@ FROM orders
 WHERE customer_id = 12345;
 ```
 
-커버링 인덱스 전 실행 결과:
+Output before the covering index:
 
 ```
  Aggregate  (cost=86.66..86.67 rows=1 width=40) (actual time=0.843..0.845 rows=1 loops=1)
@@ -653,15 +653,15 @@ WHERE customer_id = 12345;
  Execution Time: 0.980 ms
 ```
 
-- `amount`가 인덱스에 없어서 테이블 21블록을 읽습니다.
-- 플래너가 `idx_orders_customer_id` 대신 복합 인덱스 `idx_orders_cust_created`를 골랐습니다. 앞 컬럼이 `customer_id`라서 같은 일을 할 수 있기 때문입니다. **복합 인덱스가 있으면 같은 앞 컬럼의 단일 인덱스는 중복**입니다.
+- `amount` is not in the index, so 21 table blocks are read.
+- The planner chose the composite index `idx_orders_cust_created` instead of `idx_orders_customer_id`. Its leading column is `customer_id`, so it can do the same job. **With the composite index in place, a single-column index on the same leading column is redundant.**
 
 ```sql
 CREATE INDEX CONCURRENTLY idx_orders_cust_incl_amount
     ON orders (customer_id) INCLUDE (amount);
 ```
 
-커버링 인덱스 후 실행 결과:
+Output after the covering index:
 
 ```
  Aggregate  (cost=8.90..8.91 rows=1 width=40) (actual time=0.117..0.118 rows=1 loops=1)
@@ -673,21 +673,21 @@ CREATE INDEX CONCURRENTLY idx_orders_cust_incl_amount
  Execution Time: 0.160 ms
 ```
 
-`Index Only Scan`인데 `Heap Fetches: 21`입니다. 21행 모두 결국 테이블을 확인하러 갔습니다.
+It is an `Index Only Scan`, yet `Heap Fetches: 21`. All 21 rows still went to the table.
 
-#### visibility map
+#### The visibility map
 
-인덱스 항목에는 키 값과 행 위치(TID)만 있고, 행이 보이는지(가시성) 정보는 테이블의 행 헤더(`xmin`, `xmax`)에만 있습니다. 그래서 원래는 인덱스로 찾아도 매번 테이블에서 가시성을 확인해야 합니다. **visibility map**은 이 확인을 건너뛰게 해주는 지름길입니다.
+An index entry holds only the key and the row location (TID). Visibility information lives only in the row header in the table (`xmin`, `xmax`). So normally, even after finding a row via the index, the table must be checked for visibility. The **visibility map** is the shortcut that lets this check be skipped.
 
-| 항목 | 내용 |
+| Item | Details |
 |---|---|
-| 위치 | 테이블마다 별도 파일 (`<테이블 파일>_vm`) |
-| 단위 | 테이블 블록 1개당 2비트 |
-| all-visible 비트 | 블록의 모든 행이 커밋됐고 모든 트랜잭션에 보임 |
-| all-frozen 비트 | 블록의 모든 행이 freeze됨 (시나리오 5) |
-| 비트를 켜는 것 | `VACUUM`만 |
-| 비트를 끄는 것 | 블록 안의 `INSERT`/`UPDATE`/`DELETE`. `ROLLBACK`해도 다시 켜지지 않음 |
-| 쓰는 곳 | Index Only Scan, VACUUM(all-visible 블록 건너뜀), 플래너(`pg_class.relallvisible`로 비용 계산) |
+| Location | A separate file per table (`<table file>_vm`) |
+| Granularity | 2 bits per table block |
+| all-visible bit | Every row in the block is committed and visible to all transactions |
+| all-frozen bit | Every row in the block is frozen (Scenario 5) |
+| Set by | `VACUUM` only |
+| Cleared by | Any `INSERT`/`UPDATE`/`DELETE` in the block. `ROLLBACK` does not set it again |
+| Used by | Index Only Scan, VACUUM (skips all-visible blocks), planner (costs via `pg_class.relallvisible`) |
 
 ```sql
 SELECT pg_relation_size('orders', 'vm') AS vm_bytes,
@@ -700,13 +700,13 @@ SELECT pg_relation_size('orders', 'vm') AS vm_bytes,
      8192 | base/18055/18103
 ```
 
-- 블록 15,729개 × 2비트 ≈ 3.9 KB라서 visibility map은 페이지 1개(8 KB)입니다.
-- `base/18055/18103`: `18055`는 `lab` DB의 OID, `18103`은 `orders`의 파일 번호(relfilenode)입니다. 데이터 디렉터리에 `18103`(본체), `18103_fsm`(free space map), `18103_vm`(visibility map)이 나란히 있습니다.
+- 15,729 blocks × 2 bits ≈ 3.9 KB, so the visibility map is a single 8 KB page.
+- `base/18055/18103`: `18055` is the OID of the `lab` database and `18103` is the file number (relfilenode) of `orders`. The data directory holds `18103` (main), `18103_fsm` (free space map), and `18103_vm` (visibility map) side by side.
 
-#### 원인 확인: 2번의 UPDATE + ROLLBACK
+#### Finding the cause: the UPDATE + ROLLBACK from step 2
 
 ```sql
--- 건드리지 않은 다른 고객
+-- a different customer that was never touched
 EXPLAIN (ANALYZE, BUFFERS)
 SELECT count(*), sum(amount) FROM orders WHERE customer_id = 12346;
 
@@ -730,13 +730,13 @@ FROM pg_stat_user_tables WHERE relname = 'orders';
          21 |             | 2026-12-11 02:42:50.180482+00
 ```
 
-- 건드리지 않은 고객 12346은 `Heap Fetches: 0`, Buffers 4입니다.
-- all-visible이 아닌 블록은 **22개**: 옛 버전 21행이 있던 블록 21개 + 롤백된 새 버전을 쓴 블록 1개
-- `n_dead_tup = 21`: 롤백된 `UPDATE`가 남긴 새 행 버전입니다.
-- 200만 행을 넣은 직후 autovacuum이 테이블 전체를 all-visible로 만들어 두었고(PostgreSQL 13부터 `INSERT`만으로도 autovacuum이 동작), 그 뒤 2번의 `UPDATE` + `ROLLBACK`이 고객 12345 주변의 비트만 지웠습니다.
-- 플래너는 테이블 전체 비율(15,707/15,729)로 비용을 계산하므로, 특정 블록 21개의 상태는 모르고 cost를 8.79로 낮게 잡았습니다.
+- Customer 12346, never touched, shows `Heap Fetches: 0` and 4 buffers.
+- **22 blocks** are not all-visible: the 21 blocks that held the old row versions + 1 block that received the rolled-back new versions.
+- `n_dead_tup = 21`: the new row versions left behind by the rolled-back `UPDATE`.
+- Autovacuum ran right after the 2 million rows were inserted and marked the whole table all-visible (since PostgreSQL 13, inserts alone can trigger autovacuum). The `UPDATE` + `ROLLBACK` in step 2 then cleared the bits around customer 12345 only.
+- The planner costs Index Only Scans from the table-wide ratio (15,707/15,729). It does not know the state of those specific 21 blocks, so it estimated a low cost of 8.79.
 
-#### VACUUM 후
+#### After VACUUM
 
 ```sql
 VACUUM orders;
@@ -755,15 +755,15 @@ SELECT count(*), sum(amount) FROM orders WHERE customer_id = 12345;
  Execution Time: 0.131 ms
 ```
 
-| 단계 | 계획 | Heap Fetches | Buffers | Execution Time |
+| Stage | Plan | Heap Fetches | Buffers | Execution Time |
 |---|---|---|---|---|
-| 커버링 인덱스 전 | Bitmap Heap Scan | (테이블 21블록) | 24 | 0.980 ms |
-| 커버링 인덱스 후, VACUUM 전 | Index Only Scan | 21 | 25 | 0.160 ms |
-| VACUUM 후 | Index Only Scan | **0** | **4** | 0.131 ms |
+| Before covering index | Bitmap Heap Scan | (21 table blocks) | 24 | 0.980 ms |
+| Covering index, before VACUUM | Index Only Scan | 21 | 25 | 0.160 ms |
+| After VACUUM | Index Only Scan | **0** | **4** | 0.131 ms |
 
-**Index Only Scan이라는 이름만으로 판단하지 말고 `Heap Fetches`가 0인지 확인해야** 실제로 테이블을 안 읽는지 알 수 있습니다.
+**Do not judge by the name "Index Only Scan" alone; check that `Heap Fetches` is 0** to know the table is really being skipped.
 
-VACUUM 후 상태:
+State after VACUUM:
 
 ```
  relpages | relallvisible 
@@ -775,11 +775,11 @@ VACUUM 후 상태:
           0 | 2026-12-12 02:57:07.936965+00
 ```
 
-dead tuple은 정리됐지만 블록 1개가 아직 all-visible이 아닙니다. VACUUM 시점에 열려 있던 다른 트랜잭션(Supabase 백그라운드 연결 등) 때문일 수 있으며, `pg_visibility` 확장으로 확인할 수 있습니다. 시나리오 5에서 다룹니다.
+The dead tuples are gone, but one block is still not all-visible. This may be due to another transaction open at VACUUM time (such as Supabase background connections); the `pg_visibility` extension can show which block. Covered in Scenario 5.
 
 ---
 
-## 9. 정리: 인덱스 사용 현황 확인과 삭제
+## 9. Cleanup: Check Index Usage and Drop
 
 ```sql
 SELECT indexrelname,
@@ -790,7 +790,7 @@ WHERE relname = 'orders'
 ORDER BY idx_scan DESC;
 ```
 
-실행 결과:
+Output:
 
 ```
         indexrelname         | idx_scan | size  
@@ -801,17 +801,17 @@ ORDER BY idx_scan DESC;
  idx_orders_cust_created     |        2 | 60 MB
 ```
 
-| 인덱스 | idx_scan | 어디서 나왔나 | 크기 | 크기 이유 |
+| Index | idx_scan | Where it came from | Size | Why that size |
 |---|---|---|---|---|
-| `orders_pkey` | 1,314,874 | 시나리오 1 `fast.sql` 처리 건수와 정확히 같음 | 43 MB | 고유값, 중복 제거 없음 |
-| `idx_orders_customer_id` | 786,269 | 6번 pgbench 786,261 + EXPLAIN 등 | 15 MB | 중복 제거 |
-| `idx_orders_cust_incl_amount` | 3 | 8-2 실행 3번 | 60 MB | `INCLUDE`가 있는 인덱스는 중복 제거를 쓰지 않음 |
-| `idx_orders_cust_created` | 2 | 8-1, 8-2 | 60 MB | `(customer_id, created_at)` 조합이 거의 고유 |
+| `orders_pkey` | 1,314,874 | Exactly Scenario 1's `fast.sql` transaction count | 43 MB | Unique values, no deduplication |
+| `idx_orders_customer_id` | 786,269 | Step 6 pgbench 786,261 + EXPLAIN runs | 15 MB | Deduplication |
+| `idx_orders_cust_incl_amount` | 3 | 3 runs in 8-2 | 60 MB | Indexes with `INCLUDE` do not use deduplication |
+| `idx_orders_cust_created` | 2 | 8-1, 8-2 | 60 MB | `(customer_id, created_at)` pairs are nearly unique |
 
-- `idx_scan`은 통계 초기화 이후의 누적값입니다. 2나 3은 "쓸모없다"가 아니라 "만든 지 얼마 안 됐다"는 뜻입니다. 운영에서는 몇 주 이상 쌓인 값을 봅니다.
-- 인덱스 4개 합계 178 MB로 **테이블(123 MB)보다 큽니다.** 인덱스는 `INSERT`/`UPDATE` 때마다 함께 갱신되므로 효과만큼 비용이 있습니다.
+- `idx_scan` accumulates since the last stats reset. 2 or 3 does not mean "useless", only "recently created". In production, look at values accumulated over weeks.
+- The four indexes total 178 MB, **larger than the table (123 MB)**. Every index is updated on each `INSERT`/`UPDATE`, so the benefit comes with a cost.
 
-다음 시나리오를 위해 실험용 인덱스를 지웁니다.
+Drop the experimental indexes for the next scenarios.
 
 ```sql
 DROP INDEX CONCURRENTLY idx_orders_cust_created;
@@ -827,60 +827,60 @@ Indexes:
 
 ---
 
-## 부록: 실행 계획 노드 정리
+## Appendix: Plan Node Reference
 
-### 테이블을 읽는 방식
+### How the table is read
 
-**Seq Scan (순차 스캔)**
-테이블의 첫 블록부터 마지막 블록까지 전부 읽고 행마다 조건을 검사합니다. 조건과 상관없이 비용이 같습니다(이번 실습에서 항상 40,729). `Filter`, `Rows Removed by Filter`가 나오면 "읽고 나서 버렸다"는 뜻입니다. 가져오는 비율이 높을 때 가장 효율적입니다.
+**Seq Scan**
+Reads every block from first to last and checks the condition on each row. The cost is the same regardless of the condition (always 40,729 in this lab). `Filter` and `Rows Removed by Filter` mean rows were read and then discarded. Most efficient when a large fraction of rows is returned.
 
 **Parallel Seq Scan + Gather**
-Seq Scan을 여러 프로세스가 나눠서 하고 `Gather`가 결과를 모읍니다. 워커 시작 비용(1000)과 행 전달 비용(행당 0.1)이 있어서 결과 행이 적을 때만 이득입니다. `UPDATE`/`DELETE`에는 쓰이지 않습니다.
+Several processes split the Seq Scan, and `Gather` collects the results. Because of worker startup cost (1000) and per-row transfer cost (0.1), it pays off only when few rows are returned. Not used for `UPDATE`/`DELETE`.
 
 **Index Scan**
-인덱스를 키 순서대로 따라가며 항목마다 바로 테이블의 행을 읽으러 갑니다. 결과가 인덱스 순서로 나와서 정렬이나 `LIMIT`에 유리하고, 필요한 만큼만 읽고 멈출 수 있습니다. 행마다 랜덤 I/O라서 행이 많으면 급격히 비싸집니다.
+Walks the index in key order and visits the table row for each entry immediately. Results come out in index order, which helps with sorting and `LIMIT`, and it can stop after reading only what is needed. Each row is a random I/O, so it gets expensive quickly as rows increase.
 
 **Bitmap Index Scan + Bitmap Heap Scan**
-1. `Bitmap Index Scan`: 인덱스에서 조건에 맞는 행 위치를 모두 모아 비트맵을 만듭니다.
-2. `Bitmap Heap Scan`: 위치를 블록 순서로 정렬해서 테이블을 읽습니다. 같은 블록은 한 번만 읽습니다.
+1. `Bitmap Index Scan`: collects all matching row locations from the index into a bitmap.
+2. `Bitmap Heap Scan`: sorts the locations by block and reads the table, visiting each block once.
 
-Index Scan과 Seq Scan의 중간입니다. 행이 많아도 랜덤 I/O가 폭발하지 않습니다. 단점은 비트맵을 다 만든 뒤에야 첫 행이 나와 시작이 늦고, 인덱스의 정렬 순서를 잃는다는 것입니다. `Heap Blocks: exact=N`은 방문한 테이블 블록 수, `Recheck Cond`는 비트맵이 lossy일 때 조건을 다시 검사하기 위한 표시입니다.
+A middle ground between Index Scan and Seq Scan. Random I/O does not explode even with many rows. Downsides: the first row comes only after the bitmap is complete, and the index order is lost. `Heap Blocks: exact=N` is the number of table blocks visited; `Recheck Cond` is shown so conditions can be rechecked if the bitmap becomes lossy.
 
 **Index Only Scan**
-필요한 컬럼이 모두 인덱스에 있으면 인덱스만으로 답합니다. visibility map에서 all-visible이 아닌 블록은 테이블을 확인하며, 그 횟수가 `Heap Fetches`입니다.
+Answers from the index alone when all needed columns are in it. For blocks not marked all-visible in the visibility map it still checks the table; that count is `Heap Fetches`.
 
-### 결과를 가공하는 노드
+### Nodes that process results
 
-| 노드 | 하는 일 |
+| Node | What it does |
 |---|---|
-| `Sort` | 입력을 끝까지 받아서 정렬. 끝나야 첫 행을 내보냄. `top-N heapsort` / `quicksort` / `external merge` |
-| `Limit` | N행을 받으면 아래 노드에 더 요청하지 않음 |
-| `Aggregate` | `count`, `sum` 등 집계를 계산 |
-| `Update` | 아래 노드가 찾은 행을 갱신 |
+| `Sort` | Consumes all input, then sorts; emits the first row only when done. `top-N heapsort` / `quicksort` / `external merge` |
+| `Limit` | Stops requesting rows from below once it has N |
+| `Aggregate` | Computes aggregates such as `count` and `sum` |
+| `Update` | Updates the rows found by the node below |
 
-### 한눈에 비교
+### At a glance
 
-| 방식 | 테이블 읽는 순서 | 결과 순서 | 잘 맞는 경우 | 이번 실습 |
+| Method | Table read order | Result order | Best for | In this lab |
 |---|---|---|---|---|
-| Seq Scan | 블록 순서, 전부 | 물리적 순서 | 많은 비율 | 70% 이상, UPDATE |
-| Parallel Seq Scan | 블록을 나눠서 전부 | 보장 안 됨 | 큰 테이블에서 소수 행, 인덱스 없음 | 인덱스 전, 컬럼 가공 |
-| Index Scan | 인덱스 순서, 랜덤 | 인덱스 순서 | 소수 행, 정렬이나 LIMIT | 복합 인덱스 + LIMIT 5 |
-| Bitmap Heap Scan | 블록 순서, 필요한 블록만 | 물리적 순서 | 중간 비율, 흩어진 행 | 0.01% ~ 50% |
-| Index Only Scan | 테이블 거의 안 읽음 | 인덱스 순서 | 필요한 컬럼이 다 인덱스에 있을 때 | 커버링 인덱스 + VACUUM 후 |
+| Seq Scan | Block order, everything | Physical order | Large fractions | 70%+, UPDATE |
+| Parallel Seq Scan | Blocks split, everything | Not guaranteed | Few rows from a big table, no index | Before index, transformed column |
+| Index Scan | Index order, random | Index order | Few rows, ordering or LIMIT | Composite index + LIMIT 5 |
+| Bitmap Heap Scan | Block order, needed blocks only | Physical order | Medium fractions, scattered rows | 0.01% – 50% |
+| Index Only Scan | Table mostly untouched | Index order | All needed columns in the index | Covering index + after VACUUM |
 
 ---
 
-## 핵심 요약
+## Key Takeaways
 
-| 배운 것 | 한 줄 정리 |
+| Topic | Summary |
 |---|---|
-| `EXPLAIN` | 실행하지 않고 예상 계획과 비용만 봄. cost는 ms가 아님 |
-| `EXPLAIN (ANALYZE, BUFFERS)` | 실제 실행. 예상 vs 실제 행 수, 시간, 블록 수 비교. DML은 `BEGIN ... ROLLBACK` 안에서 |
-| Filter vs Index Cond | Filter는 읽고 버림, Index Cond는 찾아감 |
-| 인덱스 효과 | 블록 15,729 → 24, 워크로드 tps 약 711배 |
-| 플래너의 선택 | 이 테이블에서는 50~70% 사이에서 Bitmap → Seq Scan 전환. 강제 실행으로 판단이 맞음을 확인 |
-| 컬럼 가공 | 인덱스를 못 쓰고 행 수 추정도 틀어짐 (기본 선택도 0.5%) |
-| 복합 인덱스 | 앞 컬럼부터 사용. 정렬 순서까지 맞추면 Sort 제거, LIMIT에서 일찍 멈춤 |
-| 커버링 인덱스 | `INCLUDE`로 Index Only Scan. `Heap Fetches`는 visibility map(VACUUM)에 좌우됨 |
-| 인덱스 비용 | 중복 제거 여부로 크기가 4배 차이. 인덱스 합계가 테이블보다 커질 수 있음 |
-| 전후 비교 | 같은 pgbench 옵션으로 돌리고, `EXPLAIN ANALYZE`는 두 번째 실행끼리 비교 |
+| `EXPLAIN` | Shows the estimated plan and cost without executing. Cost is not ms |
+| `EXPLAIN (ANALYZE, BUFFERS)` | Real execution. Compare estimated vs actual rows, time, blocks. Wrap DML in `BEGIN ... ROLLBACK` |
+| Filter vs Index Cond | Filter reads and discards; Index Cond goes straight to the rows |
+| Index impact | Blocks 15,729 → 24, workload tps ~711× |
+| Planner choice | On this table, Bitmap → Seq Scan switches between 50% and 70%. Forced runs confirmed the planner was right |
+| Transformed columns | Index unusable and row estimates go wrong (default 0.5% selectivity) |
+| Composite index | Used from the leading column. Matching sort order removes the Sort and lets LIMIT stop early |
+| Covering index | `INCLUDE` enables Index Only Scan. `Heap Fetches` depends on the visibility map (VACUUM) |
+| Index cost | Deduplication can make a 4× size difference; total index size can exceed the table |
+| Fair comparison | Same pgbench options; compare second runs of `EXPLAIN ANALYZE` |

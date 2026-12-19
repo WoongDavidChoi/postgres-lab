@@ -1,33 +1,33 @@
-# 시나리오 3: 락 경합 재현과 분석
+# Scenario 3: Reproducing and Analyzing Lock Contention
 
-세션 여러 개를 동시에 열어 락 대기를 일부러 만들고, `pg_stat_activity`와 `pg_locks`로 **누가 누구를 막고 있는지** 찾아 해결합니다.
-행 락 대기, 블로커 취소와 종료, `lock_timeout`, `FOR UPDATE NOWAIT / SKIP LOCKED`, 데드락, DDL이 만드는 락 대기열, `CREATE INDEX`의 락, `idle in transaction` 자동 종료, 락 대기 로그까지 차례로 확인합니다.
+A hands-on lab that opens several sessions at once to create lock waits on purpose, then uses `pg_stat_activity` and `pg_locks` to find **who is blocking whom** and resolve it.
+It covers row lock waits, cancelling and terminating blockers, `lock_timeout`, `FOR UPDATE NOWAIT / SKIP LOCKED`, deadlocks, the lock queue created by DDL, locks taken by `CREATE INDEX`, automatic termination of `idle in transaction` sessions, and lock wait logging.
 
-## 실습 환경
+## Lab Environment
 
-| 항목 | 값 |
+| Item | Value |
 |---|---|
 | PostgreSQL | 17.6 |
-| 실행 방식 | 로컬 Docker로 띄운 Supabase PostgreSQL 컨테이너 (`supabase-db`) |
-| 슈퍼유저 | `supabase_admin` |
-| 실습 사용자 | `postgres` (`orders` 테이블 소유자) |
-| 실습 DB | `lab` |
-| 테이블 | `orders` (200만 행, 시나리오 2에서 만든 `idx_orders_customer_id` 포함) |
+| Setup | Supabase PostgreSQL container running in local Docker (`supabase-db`) |
+| Superuser | `supabase_admin` |
+| Lab user | `postgres` (owner of the `orders` table) |
+| Lab database | `lab` |
+| Table | `orders` (2 million rows, including `idx_orders_customer_id` from Scenario 2) |
 
-> **이번 시나리오의 원칙**
-> 데이터를 바꾸지 않도록 실험이 끝나면 대부분 `ROLLBACK` 합니다.
-> 모든 세션을 `postgres`로 접속합니다. 같은 롤의 세션이라 `pg_cancel_backend` / `pg_terminate_backend`를 슈퍼유저 없이 쓸 수 있습니다.
+> **Ground rules for this scenario**
+> Most experiments end with `ROLLBACK` so the data is not changed.
+> All sessions connect as `postgres`. Because they share a role, `pg_cancel_backend` / `pg_terminate_backend` work without superuser privileges.
 
 ---
 
-## 0. 터미널 준비와 모니터링 쿼리
+## 0. Terminal Setup and Monitoring Queries
 
-| 터미널 | 역할 | application_name |
+| Terminal | Role | application_name |
 |---|---|---|
-| A | 락을 잡는 세션 | `A` |
-| B | 락을 기다리는 세션 | `B` |
-| C | 모니터링, 관리 명령 | `C` |
-| D | 6번에서만 사용 | `D` |
+| A | Holds the lock | `A` |
+| B | Waits for the lock | `B` |
+| C | Monitoring and admin commands | `C` |
+| D | Used only in step 6 | `D` |
 
 ```bash
 docker exec -it <container> bash
@@ -35,18 +35,18 @@ psql -U postgres -d lab
 ```
 
 ```sql
-SET application_name = 'A';   -- 터미널마다 A / B / C / D
+SET application_name = 'A';   -- A / B / C / D per terminal
 ```
 
-> **핵심 개념: 자동 커밋**
-> psql은 기본이 자동 커밋이라 문장 하나가 끝나면 락도 바로 풀립니다.
-> 락을 붙잡아 두려면 `BEGIN`으로 트랜잭션을 열고 `COMMIT`/`ROLLBACK`을 하지 않은 상태로 둡니다.
-> 프롬프트가 `lab=*>`이면 트랜잭션이 열려 있고, `lab=!>`이면 오류로 abort된 트랜잭션입니다.
+> **Key concept: autocommit**
+> psql autocommits by default, so a lock is released as soon as each statement finishes.
+> To hold a lock, open a transaction with `BEGIN` and leave it without `COMMIT`/`ROLLBACK`.
+> A `lab=*>` prompt means a transaction is open; `lab=!>` means the transaction was aborted by an error.
 
-### 모니터링 쿼리 두 개를 2초마다 함께 반복하기
+### Repeating Both Monitoring Queries Every 2 Seconds
 
-`\watch`는 **마지막으로 보낸 쿼리 하나만** 반복합니다. 두 쿼리를 `;`로 나눠 실행하고 `\watch 2`를 하면 두 번째 쿼리만 반복됩니다.
-첫 번째 쿼리 끝을 **`\;`** 로 쓰면 psql이 두 쿼리를 하나로 묶어 한 번에 보내고, `\watch`가 둘 다 반복합니다. (PostgreSQL 15 이상의 psql은 두 결과를 모두 출력합니다.)
+`\watch` repeats **only the last query sent**. If you run the two queries separated by `;` and then `\watch 2`, only the second one repeats.
+Ending the first query with **`\;`** makes psql send both as one request, and `\watch` repeats both. (psql 15 and later prints both result sets.)
 
 ```sql
 SELECT pid,
@@ -77,35 +77,35 @@ ORDER BY l.pid, l.granted DESC
 \watch 2
 ```
 
-- `\;`로 묶인 두 쿼리는 한 요청으로 전송되어 **하나의 암묵적 트랜잭션**으로 실행되고 끝에서 커밋됩니다. 조회만 하므로 문제없고, 두 결과가 같은 시점 기준이라 오히려 비교하기 좋습니다.
-- 멈출 때는 `Ctrl+C`를 누릅니다.
+- Queries joined with `\;` are sent as one request and run as **a single implicit transaction** that commits at the end. They only read, so this is harmless, and both results reflect the same moment, which makes them easier to compare.
+- Press `Ctrl+C` to stop.
 
-> **팁: 매번 붙여넣기 귀찮다면**
-> 위 블록에서 마지막 `\watch 2` 줄을 뺀 내용을 컨테이너의 `/tmp/mon.sql`로 저장합니다.
-> 그다음 psql에서 `\i /tmp/mon.sql`로 한 번 실행한 뒤 `\watch 2`를 입력합니다.
+> **Tip: avoid pasting every time**
+> Save the block above, without the final `\watch 2` line, as `/tmp/mon.sql` in the container.
+> Then run `\i /tmp/mon.sql` once in psql and type `\watch 2`.
 
-| 컬럼 | 의미 |
+| Column | Meaning |
 |---|---|
-| `state` | `active`(실행 중), `idle`(대기), `idle in transaction`(트랜잭션을 연 채 놀고 있음) |
-| `wait_event_type = 'Lock'` | 락을 기다리는 중 |
-| `pg_blocking_pids(pid)` | 이 세션을 막고 있는 pid 배열 |
-| `query` | `idle` 세션에서는 **마지막으로 실행한** 쿼리 |
-| `granted` | `t`(true) 락 획득, `f`(false) 요청했지만 대기 중 |
+| `state` | `active` (running), `idle` (waiting for a command), `idle in transaction` (transaction open but doing nothing) |
+| `wait_event_type = 'Lock'` | Waiting for a lock |
+| `pg_blocking_pids(pid)` | Array of pids blocking this session |
+| `query` | For `idle` sessions, the **last executed** query |
+| `granted` | `t` (true) lock acquired, `f` (false) requested but still waiting |
 
-> **실무 팁:** 보통은 첫 번째 쿼리(`blocked_by`, `xact_age`)로 누가 누구를 얼마나 막는지부터 봅니다. 두 번째 쿼리(`pg_locks`)는 행 락인지 테이블 락인지 등 원인을 자세히 볼 때 씁니다.
+> **Practical tip:** Usually start with the first query (`blocked_by`, `xact_age`) to see who is blocking whom and for how long. Use the second query (`pg_locks`) to dig into the cause, such as whether it is a row lock or a table lock.
 
 ---
 
-## 1. 행 락 대기 재현
+## 1. Reproducing a Row Lock Wait
 
 ```sql
--- 터미널 A
+-- Terminal A
 BEGIN;
 UPDATE orders SET status = 'PAID' WHERE order_id = 1;
--- COMMIT 하지 않고 그대로 둡니다
+-- leave it without COMMIT
 ```
 
-실행 결과:
+Output:
 
 ```
 BEGIN
@@ -114,7 +114,7 @@ UPDATE 1
 Time: 2.927 ms
 ```
 
-### B 실행 전: A가 가진 락
+### Before Running B: Locks Held by A
 
 ```
   pid   | app  |        state        | wait_event_type | wait_event | blocked_by |    xact_age     |                         query
@@ -131,23 +131,23 @@ Time: 2.927 ms
  623205 | A   | transactionid |                        | ExclusiveLock    | t       |        125547 |
 ```
 
-(이전 시나리오에서 열어 둔 idle psql 세션 두 개는 생략)
+(Two idle psql sessions left over from earlier scenarios are omitted.)
 
-- A는 `idle in transaction`: 아무것도 하지 않으면서 트랜잭션만 열어 두고 있습니다.
-- `transactionid 125547` / `ExclusiveLock`: A의 실제 트랜잭션 ID입니다. 첫 데이터 변경 시점에 발급되며, 다른 세션이 A를 기다릴 때 이 락을 대상으로 기다립니다.
-- `virtualxid`: 모든 트랜잭션이 시작할 때 받는 가상 ID입니다.
-- UPDATE는 테이블뿐 아니라 **인덱스에도** `RowExclusiveLock`을 잡습니다.
-- `order_id = 1` 행에 대한 락은 목록에 **없습니다.** 행 락은 공유 메모리의 락 테이블이 아니라 행 헤더의 `xmax`에 기록되기 때문입니다. 그래서 수백만 행을 수정해도 락 메모리가 넘치지 않습니다.
+- A is `idle in transaction`: it does nothing but keeps the transaction open.
+- `transactionid 125547` / `ExclusiveLock`: A's real transaction ID. It is assigned at the first data change, and other sessions that need to wait for A wait on this lock.
+- `virtualxid`: a virtual ID every transaction receives when it starts.
+- An UPDATE takes `RowExclusiveLock` on **the indexes too**, not just the table.
+- There is **no** lock entry for the `order_id = 1` row. Row locks are recorded in the row header's `xmax`, not in the shared-memory lock table. That is why updating millions of rows does not exhaust lock memory.
 
-### B 실행: 대기 발생
+### Running B: The Wait Begins
 
 ```sql
--- 터미널 B
+-- Terminal B
 UPDATE orders SET status = 'CANCELLED' WHERE order_id = 1;
--- 결과 없이 멈춤
+-- hangs with no result
 ```
 
-터미널 C:
+Terminal C:
 
 ```
   pid   | app  |        state        | wait_event_type |  wait_event   | blocked_by |    xact_age     |                           query
@@ -172,55 +172,55 @@ UPDATE orders SET status = 'CANCELLED' WHERE order_id = 1;
 (12 rows)
 ```
 
-**핵심은 마지막 줄입니다.**
+**The key is the last line.**
 
 ```
 628101 | B | transactionid | ShareLock | f | 125547
 ```
 
-B가 **A의 트랜잭션 125547**에 `ShareLock`을 요청했지만 받지 못했습니다(`granted = f`). "A의 트랜잭션이 끝날 때까지 기다린다"는 뜻이고, 첫 번째 결과의 `wait_event = transactionid`, `blocked_by = {623205}`와 일치합니다.
+B requested a `ShareLock` on **A's transaction 125547** but has not received it (`granted = f`). This means "wait until A's transaction ends," and it matches `wait_event = transactionid` and `blocked_by = {623205}` in the first result.
 
-| 관찰 | 설명 |
+| Observation | Explanation |
 |---|---|
-| 왜 UPDATE인데 `ShareLock`? | B가 행을 고치기 위한 락은 따로 있습니다(테이블 `RowExclusiveLock`, 행 `tuple` 락). 트랜잭션 ID에 거는 `ShareLock`은 "그 트랜잭션이 끝나기를 기다린다"는 장치입니다. 기다리는 쪽이 여러 명일 수 있어 서로 충돌하지 않는 Share 모드를 쓰고, 주인의 `ExclusiveLock`과만 충돌합니다. |
-| `tuple` / `ExclusiveLock` (t) | B가 이 행의 **대기열 맨 앞**에 섰다는 표시입니다. 세 번째 세션이 같은 행을 수정하려 하면 이 tuple 락을 기다리며 B 뒤에 섭니다. tuple 락은 대기가 생겼을 때만 락 테이블에 들어갑니다. |
-| B도 transactionid 125555 보유 | UPDATE 처리 코드가 행을 고치기 전에 자기 트랜잭션 ID부터 확보하기 때문입니다. 트랜잭션 ID를 가진 세션은 모두 자기 ID에 `ExclusiveLock`을 겁니다. |
-| 125547 → 125555 | 그 사이 다른 세션(Supabase 백그라운드 작업 등)이 트랜잭션 ID를 썼습니다. |
-| relation 락은 모두 `t` | 테이블 수준에서는 서로 충돌하지 않습니다. 충돌은 행 하나에서만 일어납니다. |
+| Why `ShareLock` for an UPDATE? | B's locks for modifying the row are separate (table `RowExclusiveLock`, row `tuple` lock). The `ShareLock` on a transaction ID is a mechanism for "wait until that transaction ends." Several sessions may wait at once, so it uses Share mode, which does not conflict with other waiters and conflicts only with the owner's `ExclusiveLock`. |
+| `tuple` / `ExclusiveLock` (t) | Shows that B is **first in the queue** for this row. A third session trying to modify the same row would wait on this tuple lock behind B. Tuple locks enter the lock table only when a wait occurs. |
+| B also holds transactionid 125555 | The UPDATE code secures its own transaction ID before modifying the row. Every session with a transaction ID holds an `ExclusiveLock` on its own ID. |
+| 125547 → 125555 | Other sessions (such as Supabase background jobs) used transaction IDs in between. |
+| All relation locks are `t` | There is no conflict at the table level. The conflict is only on one row. |
 
-> **행 락 대기 판별법:** 대기 중인 줄의 `locktype = transactionid`, `granted = f`이고 기다리는 세션이 `tuple` 락을 들고 있으면 행 하나를 두고 다투는 상황입니다. 그 `transactionid`를 `ExclusiveLock`으로 쥔 세션이 블로커입니다.
-> 테이블 락 대기라면 `locktype = relation`, `granted = f`로 나옵니다 (6번 참조).
+> **How to identify a row lock wait:** If the waiting entry has `locktype = transactionid`, `granted = f`, and the waiting session holds a `tuple` lock, sessions are fighting over a single row. The session holding that `transactionid` with `ExclusiveLock` is the blocker.
+> A table lock wait shows `locktype = relation`, `granted = f` instead (see step 6).
 
-### 해결
+### Resolution
 
 ```sql
--- 터미널 A
+-- Terminal A
 ROLLBACK;
 ```
 
-B의 UPDATE가 즉시 `UPDATE 1`로 끝납니다. B는 자동 커밋이므로 `order_id = 1`은 `CANCELLED`로 저장됩니다.
+B's UPDATE finishes immediately with `UPDATE 1`. B autocommits, so `order_id = 1` is saved as `CANCELLED`.
 
 ---
 
-## 2. 블로커 강제로 끊기
+## 2. Forcibly Removing the Blocker
 
-1번 상황을 다시 만듭니다.
+Recreate the situation from step 1.
 
 ```sql
--- 터미널 A
+-- Terminal A
 BEGIN;
 UPDATE orders SET status = 'PAID' WHERE order_id = 1;
 ```
 
 ```sql
--- 터미널 B
-UPDATE orders SET status = 'CANCELLED' WHERE order_id = 1;   -- 대기
+-- Terminal B
+UPDATE orders SET status = 'CANCELLED' WHERE order_id = 1;   -- waits
 ```
 
-### 2-1. 대기하는 쪽 취소: `pg_cancel_backend`
+### 2-1. Cancel the Waiter: `pg_cancel_backend`
 
 ```sql
-SELECT pg_cancel_backend(628101);   -- B의 pid
+SELECT pg_cancel_backend(628101);   -- B's pid
 ```
 
 ```
@@ -230,7 +230,7 @@ SELECT pg_cancel_backend(628101);   -- B의 pid
 (1 row)
 ```
 
-B 화면:
+Terminal B:
 
 ```
 ERROR:  canceling statement due to user request
@@ -239,26 +239,26 @@ Time: 40035.026 ms (00:40.035)
 lab=>
 ```
 
-- B는 40초 동안 기다리다 취소됐습니다. **문장만 취소**되고 세션은 살아 있습니다.
-- `tuple (15728,101)`: 기다리던 행의 물리적 위치(ctid)로, 15728번 페이지(8 KB 블록)의 101번 슬롯입니다.
+- B waited 40 seconds before being cancelled. **Only the statement is cancelled**; the session stays alive.
+- `tuple (15728,101)`: the physical location (ctid) of the row it was waiting for, slot 101 on page 15728 (an 8 KB block).
 
 ```sql
 SELECT ctid, order_id, status FROM orders WHERE order_id = 1;
 ```
 
-- A의 락은 그대로입니다 (A 프롬프트가 `lab=*>`).
+- A's lock is unchanged (A's prompt is `lab=*>`).
 
-> **참고:** 실습에서는 `pg_cancel_backend`를 터미널 A(블로커 자신)에서 실행했지만 결과는 같습니다. 같은 `postgres` 롤의 세션이면 어디서든 취소할 수 있습니다. 다만 역할이 섞이지 않도록 관리 명령은 터미널 C에서 실행하는 것을 권장합니다.
+> **Note:** In this lab, `pg_cancel_backend` was run from terminal A (the blocker itself), with the same result. Any session of the same `postgres` role can cancel. Still, run admin commands from terminal C so the roles do not get mixed up.
 
-### 2-2. 블로커 종료: `pg_terminate_backend`
+### 2-2. Terminate the Blocker: `pg_terminate_backend`
 
-B에서 UPDATE를 다시 실행해 대기시킨 뒤:
+Run B's UPDATE again so it waits, then:
 
 ```sql
-SELECT pg_terminate_backend(623205);   -- A의 pid
+SELECT pg_terminate_backend(623205);   -- A's pid
 ```
 
-실행 결과 (터미널 A에서 실행해 A가 스스로를 종료):
+Output (run from terminal A, so A terminated itself):
 
 ```
 FATAL:  terminating connection due to administrator command
@@ -269,29 +269,29 @@ The connection to the server was lost. Attempting reset: Succeeded.
 Time: 28.264 ms
 ```
 
-- 서버가 A의 백엔드 프로세스만 종료했습니다. "terminated abnormally"는 psql의 일반 메시지이며 서버가 죽은 것이 아닙니다.
-- A의 열린 트랜잭션은 **자동으로 롤백**되고, 락이 풀려 B의 UPDATE가 끝납니다.
-- `Attempting reset: Succeeded.`: psql이 자동 재접속했습니다. **새 세션**이라 pid가 바뀌고 `application_name`도 기본값 `psql`로 돌아갑니다. (이후 출력에서 A가 `629892 | psql`로 보이는 이유)
+- The server terminated only A's backend process. "Terminated abnormally" is a generic psql message; the server did not crash.
+- A's open transaction is **rolled back automatically**, the lock is released, and B's UPDATE completes.
+- `Attempting reset: Succeeded.`: psql reconnected automatically. It is a **new session**, so the pid changes and `application_name` reverts to the default `psql`. (This is why A appears as `629892 | psql` in later output.)
 
-> **주의:** `pg_cancel_backend`는 `idle in transaction` 세션에는 효과가 없습니다. 실행 중인 문장이 없기 때문입니다. 놀고 있는 블로커는 `pg_terminate_backend`로 끊어야 합니다.
+> **Caution:** `pg_cancel_backend` has no effect on an `idle in transaction` session, because no statement is running. An idle blocker must be removed with `pg_terminate_backend`.
 
 ---
 
-## 3. lock_timeout: 무한정 기다리지 않기
+## 3. lock_timeout: Not Waiting Forever
 
 ```sql
--- 터미널 A
+-- Terminal A
 BEGIN;
 UPDATE orders SET status = 'PAID' WHERE order_id = 1;
 ```
 
 ```sql
--- 터미널 B
+-- Terminal B
 SET lock_timeout = '3s';
 UPDATE orders SET status = 'CANCELLED' WHERE order_id = 1;
 ```
 
-실행 결과:
+Output:
 
 ```
 SET
@@ -301,21 +301,21 @@ CONTEXT:  while updating tuple (15728,103) in relation "orders"
 Time: 3000.891 ms (00:03.001)
 ```
 
-- 정확히 3초 후 B가 스스로 포기했습니다.
-- 수동 취소는 `user request`, 타임아웃은 `lock timeout`으로 원인이 구분됩니다.
-- **ctid가 101에서 103으로 바뀌었습니다.** PostgreSQL의 UPDATE는 행을 그 자리에서 고치지 않고 **새 버전을 만들고 옛 버전은 죽은 튜플로 남깁니다.** 앞의 UPDATE들이 같은 페이지의 다음 슬롯에 새 버전을 만든 결과입니다. (시나리오 5 VACUUM과 연결)
+- B gave up on its own after exactly 3 seconds.
+- A manual cancel reports `user request`; a timeout reports `lock timeout`, so the cause is distinguishable.
+- **The ctid changed from 101 to 103.** A PostgreSQL UPDATE does not modify a row in place; it **creates a new version and leaves the old one as a dead tuple.** The earlier UPDATEs placed new versions in later slots of the same page. (Connects to Scenario 5, VACUUM.)
 
-| 설정 | 의미 |
+| Setting | Meaning |
 |---|---|
-| `lock_timeout` | 락을 기다리는 시간만 제한. **0(기본값)은 타임아웃 없음, 즉 무한 대기** |
-| `statement_timeout` | 문장 전체 실행 시간 제한 (락 대기 포함) |
+| `lock_timeout` | Limits only the time spent waiting for a lock. **0 (the default) means no timeout, i.e., wait forever** |
+| `statement_timeout` | Limits the total statement run time (including lock waits) |
 
-정리:
+Cleanup:
 
 ```sql
--- 터미널 B
-RESET lock_timeout;    -- SET은 그 세션에만 적용되므로 되돌림
--- 터미널 A
+-- Terminal B
+RESET lock_timeout;    -- SET applies only to this session, so revert it
+-- Terminal A
 ROLLBACK;
 ```
 
@@ -323,23 +323,23 @@ ROLLBACK;
 
 ## 4. SELECT ... FOR UPDATE / NOWAIT / SKIP LOCKED
 
-`FOR UPDATE`는 읽은 값을 바탕으로 곧 그 행을 고칠 때, 그 사이 다른 세션이 바꾸지 못하게 잠그는 용도입니다. (예: 잔액을 읽고 차감, 재고를 확인하고 감소)
+`FOR UPDATE` locks rows you are about to modify based on what you read, so other sessions cannot change them in between (for example, reading a balance and deducting from it, or checking stock and decreasing it).
 
 ### 4-1. FOR UPDATE
 
 ```sql
--- 터미널 A
+-- Terminal A
 BEGIN;
 SELECT order_id, status FROM orders WHERE order_id = 2 FOR UPDATE;
 ```
 
 ```sql
--- 터미널 B
-SELECT order_id, status FROM orders WHERE order_id = 2;              -- 바로 나옴
-SELECT order_id, status FROM orders WHERE order_id = 2 FOR UPDATE;   -- 대기
+-- Terminal B
+SELECT order_id, status FROM orders WHERE order_id = 2;              -- returns immediately
+SELECT order_id, status FROM orders WHERE order_id = 2 FOR UPDATE;   -- waits
 ```
 
-실행 결과:
+Output:
 
 ```
  order_id | status
@@ -348,18 +348,18 @@ SELECT order_id, status FROM orders WHERE order_id = 2 FOR UPDATE;   -- 대기
 (1 row)
 
 Time: 0.853 ms
-                         ← 두 번째 SELECT는 결과 없이 대기
+                         ← the second SELECT waits with no result
 ```
 
-- **일반 SELECT는 행 락을 기다리지 않습니다.** 자기 스냅샷에 보이는 버전을 읽습니다. 읽기와 쓰기가 서로 막지 않는 것이 MVCC의 핵심입니다.
-- `FOR UPDATE`는 UPDATE와 같은 행 락을 요청하므로 대기합니다. 이때 테이블 수준 락은 `RowExclusiveLock`보다 한 단계 약한 **`RowShareLock`** 입니다.
+- **A plain SELECT does not wait for row locks.** It reads the version visible in its snapshot. Readers and writers not blocking each other is the core of MVCC.
+- `FOR UPDATE` requests the same row lock as an UPDATE, so it waits. Its table-level lock is **`RowShareLock`**, one step weaker than `RowExclusiveLock`.
 
-B에서 `Ctrl+C`로 취소합니다.
+Cancel B with `Ctrl+C`.
 
 ### 4-2. NOWAIT
 
 ```sql
--- 터미널 B
+-- Terminal B
 SELECT order_id FROM orders WHERE order_id = 2 FOR UPDATE NOWAIT;
 ```
 
@@ -368,13 +368,13 @@ ERROR:  could not obtain lock on row in relation "orders"
 Time: 0.878 ms
 ```
 
-- 기다리지 않고 즉시 실패합니다. 오류 메시지도 `lock timeout`과 달라, 애플리케이션이 "다른 사람이 처리 중"인 상황을 바로 구분할 수 있습니다.
-- `lock_timeout = 0`은 무한 대기이므로 NOWAIT와 다릅니다. 가장 가까운 설정은 `lock_timeout = '1ms'` 같은 아주 짧은 값입니다.
+- It fails immediately without waiting. The error message also differs from `lock timeout`, so an application can tell right away that "someone else is working on it."
+- `lock_timeout = 0` means wait forever, so it is not the same as NOWAIT. The closest setting is a very short value such as `lock_timeout = '1ms'`.
 
-### 4-3. SKIP LOCKED (작업 큐 패턴)
+### 4-3. SKIP LOCKED (Work Queue Pattern)
 
 ```sql
--- 터미널 A
+-- Terminal A
 ROLLBACK;
 BEGIN;
 SELECT order_id FROM orders
@@ -394,7 +394,7 @@ FOR UPDATE SKIP LOCKED;
 ```
 
 ```sql
--- 터미널 B
+-- Terminal B
 BEGIN;
 SELECT order_id FROM orders
 WHERE status = 'NEW'
@@ -414,41 +414,41 @@ FOR UPDATE SKIP LOCKED;
 Time: 0.972 ms
 ```
 
-| 워커 | 받은 행 | 대기 |
+| Worker | Rows received | Wait |
 |---|---|---|
-| A | 3, 4, 14 | 없음 |
-| B | 27, 32, 33 | 없음 (잠긴 행은 건너뜀) |
+| A | 3, 4, 14 | None |
+| B | 27, 32, 33 | None (locked rows skipped) |
 
-- 중간 번호가 빠진 것은 status가 `NEW`가 아니기 때문입니다 (NEW는 전체의 약 1/6).
-- `FOR UPDATE`만 쓰면 B는 3번 행에서 A를 기다립니다. 워커를 늘려도 한 줄로 서서 처리량이 늘지 않습니다.
-- `SKIP LOCKED`는 "잠긴 행을 만나면 건너뛰라"는 옵션이라 효과는 나중에 온 쪽에서 나타납니다. 실무에서는 어느 워커가 먼저 올지 모르므로 **모든 워커가 같은 쿼리**를 씁니다.
-- 잠긴 행이 결과에서 빠지므로 정확한 집계나 보고서에는 쓰면 안 됩니다.
+- The gaps in the numbers are rows whose status is not `NEW` (about 1/6 of rows are NEW).
+- With plain `FOR UPDATE`, B would wait for A at row 3. Adding workers would not raise throughput because they would queue in a single line.
+- `SKIP LOCKED` means "skip rows that are locked," so its effect shows up in the later session. In practice you cannot know which worker arrives first, so **every worker uses the same query**.
+- Locked rows are omitted from the result, so do not use it for exact counts or reports.
 
 ```sql
--- 터미널 A, B 모두
+-- Terminals A and B
 ROLLBACK;
 ```
 
 ---
 
-## 5. 데드락
+## 5. Deadlock
 
-**순서가 중요합니다.**
+**The order matters.**
 
 ```sql
--- ① 터미널 A
+-- ① Terminal A
 BEGIN;
 UPDATE orders SET amount = amount + 1 WHERE order_id = 10;
--- ② 터미널 B
+-- ② Terminal B
 BEGIN;
 UPDATE orders SET amount = amount + 1 WHERE order_id = 20;
--- ③ 터미널 A
-UPDATE orders SET amount = amount + 1 WHERE order_id = 20;   -- B를 기다림
--- ④ 터미널 B
-UPDATE orders SET amount = amount + 1 WHERE order_id = 10;   -- A를 기다림 → 순환
+-- ③ Terminal A
+UPDATE orders SET amount = amount + 1 WHERE order_id = 20;   -- waits for B
+-- ④ Terminal B
+UPDATE orders SET amount = amount + 1 WHERE order_id = 10;   -- waits for A → cycle
 ```
 
-④ 실행 결과 (터미널 B):
+Output of ④ (terminal B):
 
 ```
 ERROR:  deadlock detected
@@ -459,19 +459,19 @@ CONTEXT:  while updating tuple (0,10) in relation "orders"
 Time: 1001.011 ms (00:01.001)
 ```
 
-| 세션 | pid | 자기 트랜잭션 | 기다리는 대상 |
+| Session | pid | Own transaction | Waiting for |
 |---|---|---|---|
-| B | 628101 | 125756 | A의 125752 (order_id 10) |
-| A | 629892 | 125752 | B의 125756 (order_id 20) |
+| B | 628101 | 125756 | A's 125752 (order_id 10) |
+| A | 629892 | 125752 | B's 125756 (order_id 20) |
 
-- 1번의 행 락 대기가 양방향으로 엮여 원을 이룬 형태입니다.
-- **1001 ms**: 락 대기가 `deadlock_timeout`(기본 1초)을 넘으면 그때 데드락 검사를 합니다. 검사 비용이 비싸서 매번 하지 않습니다.
-- **왜 B가 희생됐나:** A는 ③에서 먼저 기다렸지만, A의 1초 검사 때는 B가 아직 ④를 실행하기 전이라 순환이 없었습니다. B가 기다리기 시작하고 1초 뒤 B의 검사에서 순환이 발견되어, 검사한 B가 자기 트랜잭션을 중단했습니다.
-- `tuple (0,10)`: `order_id = 10`은 한 번도 수정되지 않아 처음 넣은 위치(0번 페이지 10번 슬롯) 그대로입니다.
-- 희생된 B는 abort 상태(`lab=!>`)가 되어 `ROLLBACK`만 받습니다. A는 B의 락이 풀려 ③이 끝나지만 **트랜잭션은 열린 채**라 직접 끝내야 합니다.
+- This is the row lock wait from step 1 running in both directions and forming a cycle.
+- **1001 ms**: deadlock detection runs only once a lock wait exceeds `deadlock_timeout` (default 1 second). The check is expensive, so it does not run on every wait.
+- **Why B was the victim:** A started waiting first at ③, but when A's 1-second check ran, B had not yet run ④, so there was no cycle. One second after B began waiting, B's check found the completed cycle, and B aborted its own transaction.
+- `tuple (0,10)`: `order_id = 10` had never been modified, so it is still in its original location (page 0, slot 10).
+- The victim B is in an aborted state (`lab=!>`) and accepts only `ROLLBACK`. A's ③ completes once B's lock is released, but **A's transaction is still open**, so it must be ended explicitly.
 
 ```sql
--- 터미널 A, B 모두
+-- Terminals A and B
 ROLLBACK;
 ```
 
@@ -486,32 +486,32 @@ SELECT datname, deadlocks FROM pg_stat_database WHERE datname = 'lab';
 (1 row)
 ```
 
-- 누적 횟수이므로 운영에서는 **증가 속도**를 모니터링합니다. 어떤 쿼리끼리 엮였는지는 서버 로그에 남습니다 (9번 참조).
+- This is a cumulative count, so in production you monitor its **rate of increase**. Which queries were involved is recorded in the server log (see step 9).
 
-> **예방법:** 여러 행을 수정할 때 항상 같은 순서(예: `order_id` 오름차순)로 잠그면 순환이 생기지 않습니다.
+> **Prevention:** When modifying multiple rows, always lock them in the same order (for example, ascending `order_id`) and no cycle can form.
 
 ---
 
-## 6. DDL이 만드는 락 대기열 (가장 위험한 패턴)
+## 6. The Lock Queue Created by DDL (The Most Dangerous Pattern)
 
 ```sql
--- ① 터미널 A: 평범한 읽기 트랜잭션을 열어둠
+-- ① Terminal A: keep an ordinary read transaction open
 BEGIN;
 SELECT count(*) FROM orders WHERE order_id < 100;
 ```
 
 ```sql
--- ② 터미널 B: 컬럼 추가 (AccessExclusiveLock 필요)
-ALTER TABLE orders ADD COLUMN note text;   -- 대기
+-- ② Terminal B: add a column (needs AccessExclusiveLock)
+ALTER TABLE orders ADD COLUMN note text;   -- waits
 ```
 
 ```sql
--- ③ 터미널 D
+-- ③ Terminal D
 SET application_name = 'D';
-SELECT * FROM orders WHERE order_id = 5;   -- 이것도 대기!
+SELECT * FROM orders WHERE order_id = 5;   -- this waits too!
 ```
 
-터미널 C:
+Terminal C:
 
 ```
   pid   | app  |        state        | wait_event_type | wait_event | blocked_by |    xact_age     |                       query
@@ -534,54 +534,54 @@ SELECT * FROM orders WHERE order_id = 5;   -- 이것도 대기!
 (9 rows)
 ```
 
-(A는 2-2에서 재접속한 뒤 이름을 다시 붙이지 않아 `psql`로 보입니다.)
+(A shows as `psql` because its name was not set again after reconnecting in step 2-2.)
 
-**대기 사슬**
+**Wait chain**
 
 ```
-A (629892)  orders AccessShareLock        granted = t   ← 46초째 idle in transaction
+A (629892)  orders AccessShareLock        granted = t   ← idle in transaction for 46 s
   └ B (628101)  orders AccessExclusiveLock  granted = f   blocked_by {A}
       └ D (630685)  orders AccessShareLock    granted = f   blocked_by {B}
 ```
 
-- D의 `AccessShareLock`은 A가 가진 락과 같은 모드라 충돌하지 않는데도 기다립니다. **대기열에서 B 뒤에 서기 때문**이며, D의 `blocked_by`가 A가 아니라 B인 이유입니다.
-- 대기 원인이 `wait_event = relation`, `locktype = relation`으로, 행 락 대기(`transactionid`)와 구분되는 **테이블 락 대기**입니다.
-- A는 SELECT 하나만 했지만 트랜잭션이 열려 있는 한 `AccessShareLock`을 계속 쥡니다.
-- 운영에서는 이 순간 해당 테이블을 쓰는 모든 쿼리가 쌓이며 커넥션이 고갈됩니다.
+- D's `AccessShareLock` is the same mode as A's and does not conflict with it, yet D waits. **It is queued behind B**, which is why D's `blocked_by` is B, not A.
+- The wait shows `wait_event = relation`, `locktype = relation`: a **table lock wait**, distinct from a row lock wait (`transactionid`).
+- A ran only one SELECT, but it keeps holding `AccessShareLock` as long as the transaction stays open.
+- In production, every query on that table piles up at this point and connections run out.
 
-### 해결과 예방
+### Resolution and Prevention
 
 ```sql
--- 터미널 A
-ROLLBACK;     -- B의 ALTER와 D의 SELECT가 연달아 풀림
+-- Terminal A
+ROLLBACK;     -- B's ALTER and D's SELECT are released in turn
 ```
 
-DDL 전에 `lock_timeout`을 짧게 걸어, 락을 못 잡으면 빨리 포기하고 재시도합니다.
+Set a short `lock_timeout` before DDL so it gives up quickly and can be retried if it cannot get the lock.
 
 ```sql
 SET lock_timeout = '2s';
 ALTER TABLE orders DROP COLUMN note;
--- 블로커가 있으면: ERROR:  canceling statement due to lock timeout
+-- with a blocker: ERROR:  canceling statement due to lock timeout
 RESET lock_timeout;
 ```
 
-### 락 모드 요약
+### Lock Mode Summary
 
-| 락 모드 | 잡는 작업 | 충돌하는 대표 작업 |
+| Lock mode | Taken by | Typical conflicts |
 |---|---|---|
 | `AccessShareLock` | `SELECT` | `ALTER TABLE`, `DROP`, `TRUNCATE`, `VACUUM FULL` |
 | `RowShareLock` | `SELECT ... FOR UPDATE/SHARE` | `AccessExclusiveLock`, `ExclusiveLock` |
-| `RowExclusiveLock` | `INSERT` / `UPDATE` / `DELETE` | `CREATE INDEX`(비동시), DDL |
-| `ShareUpdateExclusiveLock` | `VACUUM`, `ANALYZE`, `CREATE INDEX CONCURRENTLY` | 같은 모드끼리, DDL |
+| `RowExclusiveLock` | `INSERT` / `UPDATE` / `DELETE` | `CREATE INDEX` (non-concurrent), DDL |
+| `ShareUpdateExclusiveLock` | `VACUUM`, `ANALYZE`, `CREATE INDEX CONCURRENTLY` | Itself, DDL |
 | `ShareLock` | `CREATE INDEX` | `INSERT` / `UPDATE` / `DELETE` |
-| `AccessExclusiveLock` | 대부분의 `ALTER TABLE`, `DROP`, `TRUNCATE` | **모든 것** (`SELECT` 포함) |
+| `AccessExclusiveLock` | Most `ALTER TABLE`, `DROP`, `TRUNCATE` | **Everything** (including `SELECT`) |
 
 ---
 
 ## 7. CREATE INDEX vs CREATE INDEX CONCURRENTLY
 
 ```sql
--- 터미널 A
+-- Terminal A
 CREATE INDEX idx_orders_created_at ON orders (created_at);
 ```
 
@@ -590,46 +590,46 @@ CREATE INDEX
 Time: 825.196 ms
 ```
 
-0.8초 만에 끝나 B의 UPDATE를 그 사이에 실행하기 어렵습니다. 일반 `CREATE INDEX`는 트랜잭션 안에 넣을 수 있으므로 락을 붙잡아 두고 관찰합니다.
+It finished in 0.8 seconds, too fast to run B's UPDATE in between. A plain `CREATE INDEX` can run inside a transaction, so hold the lock that way to observe it.
 
 ```sql
--- 터미널 A
+-- Terminal A
 DROP INDEX idx_orders_created_at;
 BEGIN;
 CREATE INDEX idx_orders_created_at ON orders (created_at);
--- COMMIT 하지 않음
+-- do not COMMIT
 ```
 
 ```sql
--- 터미널 B
-UPDATE orders SET amount = amount WHERE order_id = 30;   -- 대기
+-- Terminal B
+UPDATE orders SET amount = amount WHERE order_id = 30;   -- waits
 ```
 
-- C에서 A는 `orders`에 `ShareLock` (t), B는 `RowExclusiveLock` (**f**)로 보입니다. 일반 `CREATE INDEX`는 **쓰기를 막습니다.**
-- A에서 `ROLLBACK`하면 B가 풀리고 인덱스 생성도 취소됩니다.
+- In terminal C, A holds `ShareLock` on `orders` (t) and B's `RowExclusiveLock` is (**f**). A plain `CREATE INDEX` **blocks writes.**
+- `ROLLBACK` in A releases B and cancels the index build.
 
 ```sql
 CREATE INDEX CONCURRENTLY idx_orders_created_at ON orders (created_at);
 ```
 
-- `CONCURRENTLY`는 `ShareUpdateExclusiveLock`을 잡아 INSERT/UPDATE/DELETE를 막지 않습니다.
-- 대신 테이블을 두 번 훑어 더 오래 걸리고, 트랜잭션 블록(`BEGIN`) 안에서는 실행할 수 없으며, 실패하면 `INVALID` 인덱스가 남을 수 있습니다.
+- `CONCURRENTLY` takes `ShareUpdateExclusiveLock` and does not block INSERT/UPDATE/DELETE.
+- In exchange, it scans the table twice and takes longer, cannot run inside a transaction block (`BEGIN`), and can leave an `INVALID` index if it fails.
 
 ---
 
-## 8. idle in transaction 자동 종료
+## 8. Automatically Ending idle in transaction Sessions
 
 ```sql
--- 터미널 A
+-- Terminal A
 ROLLBACK;
 SET idle_in_transaction_session_timeout = '10s';
 BEGIN;
 SELECT 1;
--- 10초 이상 기다린 후
+-- wait more than 10 seconds
 SELECT 2;
 ```
 
-실행 결과:
+Output:
 
 ```
 ROLLBACK
@@ -648,10 +648,10 @@ server closed the connection unexpectedly
 The connection to the server was lost. Attempting reset: Succeeded.
 ```
 
-- 연결은 10초가 지난 순간 끊겼고, psql은 다음 쿼리를 보낼 때 이를 알아챘습니다. 열린 트랜잭션은 자동 롤백됩니다.
-- 재접속한 세션에는 이 설정이 없습니다. `SET`은 그 세션에만 적용되므로, 계속 적용하려면 `ALTER ROLE ... SET` 또는 `ALTER DATABASE ... SET`을 씁니다.
+- The connection was closed the moment 10 seconds passed; psql noticed when it sent the next query. The open transaction is rolled back automatically.
+- The reconnected session does not have this setting. `SET` applies only to that session; to keep it in effect, use `ALTER ROLE ... SET` or `ALTER DATABASE ... SET`.
 
-찾는 쿼리:
+Query to find such sessions:
 
 ```sql
 SELECT pid, application_name, state,
@@ -662,13 +662,13 @@ WHERE state = 'idle in transaction'
 ORDER BY xact_start;
 ```
 
-> `idle in transaction` 세션은 락을 쥐고 있을 뿐 아니라 VACUUM이 오래된 행 버전을 정리하지 못하게 막습니다. (시나리오 5와 연결)
+> `idle in transaction` sessions not only hold locks but also prevent VACUUM from cleaning up old row versions. (Connects to Scenario 5.)
 
 ---
 
-## 9. 락 대기를 서버 로그에 남기기
+## 9. Logging Lock Waits to the Server Log
 
-지나간 락 문제는 실시간 모니터링으로 볼 수 없으므로 **사후 분석은 로그가 1순위**입니다.
+Past lock problems cannot be seen with real-time monitoring, so **the log is the first place to look in post-incident analysis.**
 
 ```sql
 -- psql -U supabase_admin -d lab
@@ -676,15 +676,15 @@ ALTER SYSTEM SET log_lock_waits = on;
 SELECT pg_reload_conf();
 ```
 
-`deadlock_timeout`(1초)을 넘긴 락 대기가 로그에 남습니다. 확인은 호스트에서:
+Lock waits longer than `deadlock_timeout` (1 second) are logged. Check from the host:
 
 ```bash
 docker logs supabase-db 2>&1 | grep -i -A 2 "still waiting"
 ```
 
-### 트러블슈팅: 로그에 아무것도 안 나옴
+### Troubleshooting: Nothing in the Log
 
-**① 로그 출력 위치 확인**
+**① Check where logs go**
 
 ```sql
 SHOW log_lock_waits;
@@ -711,14 +711,14 @@ SELECT pg_current_logfile();
 
 ```
 
-- `logging_collector = off`, `log_destination = stderr`: 로그 파일이 없고 모든 로그가 stderr로 나갑니다. Docker가 이를 호스트 쪽에 저장하므로 `docker logs`로만 볼 수 있습니다.
+- `logging_collector = off`, `log_destination = stderr`: there is no log file, and all logs go to stderr. Docker stores them on the host, so they can only be read with `docker logs`.
 
 ```bash
 docker inspect --format '{{.LogPath}}' supabase-db
 # /var/lib/docker/containers/<container-id>/<container-id>-json.log
 ```
 
-**② 로그 레벨 확인**
+**② Check the log level**
 
 ```bash
 docker logs supabase-db --tail 30
@@ -732,7 +732,7 @@ docker logs supabase-db 2>&1 | grep -ci "deadlock"
 0
 ```
 
-최근 줄이 전부 `FATAL`이고 데드락은 0건입니다.
+The recent lines are all `FATAL`, and there are zero deadlock entries.
 
 ```sql
 SHOW log_min_messages;
@@ -744,11 +744,11 @@ SHOW log_min_messages;
  fatal
 ```
 
-**원인:** `log_min_messages = fatal`이라 FATAL과 PANIC만 남습니다. `still waiting`(LOG)과 데드락 오류(ERROR)가 모두 걸러졌습니다.
+**Cause:** With `log_min_messages = fatal`, only FATAL and PANIC are logged. Both `still waiting` (LOG) and the deadlock error (ERROR) were filtered out.
 
-> 서버 로그 기준 레벨 순서는 `DEBUG < INFO < NOTICE < WARNING < ERROR < LOG < FATAL < PANIC`입니다. LOG는 ERROR보다 위라서 `error`까지는 LOG가 출력되고 `fatal`부터 빠집니다. PostgreSQL 기본값은 `warning`입니다.
+> For the server log, the level order is `DEBUG < INFO < NOTICE < WARNING < ERROR < LOG < FATAL < PANIC`. LOG ranks above ERROR, so LOG messages are still written up to `error` and are dropped only from `fatal`. The PostgreSQL default is `warning`.
 
-**③ ALTER SYSTEM이 안 먹힘**
+**③ ALTER SYSTEM has no effect**
 
 ```sql
 ALTER SYSTEM SET log_min_messages = 'warning';
@@ -767,7 +767,7 @@ ALTER SYSTEM
  fatal
 ```
 
-값의 출처를 확인합니다.
+Check where the value comes from.
 
 ```sql
 SELECT setting, source, sourcefile, sourceline
@@ -787,27 +787,27 @@ LEFT JOIN pg_database d ON d.oid = s.setdatabase
 LEFT JOIN pg_roles    r ON r.oid = s.setrole;
 ```
 
-(롤/DB 단위 설정에는 `log_min_messages`가 없음)
+(No `log_min_messages` in any role- or database-level setting.)
 
-**원인:** 컨테이너가 Postgres를 `-c log_min_messages=fatal` 명령행 옵션으로 띄웠습니다. 설정 우선순위는 다음과 같습니다.
+**Cause:** The container starts Postgres with the command-line option `-c log_min_messages=fatal`. Setting precedence is:
 
 ```
-postgresql.conf < postgresql.auto.conf (ALTER SYSTEM) < 명령행 (-c)
-  < ALTER DATABASE < ALTER ROLE < 세션 SET
+postgresql.conf < postgresql.auto.conf (ALTER SYSTEM) < command line (-c)
+  < ALTER DATABASE < ALTER ROLE < session SET
 ```
 
-`ALTER SYSTEM`은 명령행보다 아래라 이길 수 없습니다.
+`ALTER SYSTEM` ranks below the command line, so it cannot win.
 
-**④ 해결: DB 단위로 덮어쓰기**
+**④ Fix: override at the database level**
 
 ```sql
 -- supabase_admin
 ALTER DATABASE lab SET log_min_messages = 'warning';
-ALTER SYSTEM RESET log_min_messages;   -- 효과 없던 설정 정리
+ALTER SYSTEM RESET log_min_messages;   -- remove the ineffective setting
 SELECT pg_reload_conf();
 ```
 
-DB/롤 단위 설정은 **새로 접속한 세션부터** 적용됩니다.
+Database- and role-level settings apply **only to newly connected sessions**.
 
 ```
 lab=> SHOW log_min_messages;
@@ -816,12 +816,12 @@ lab=> SHOW log_min_messages;
  warning
 ```
 
-- `log_min_messages`는 세션마다 적용되는 값입니다. `still waiting`은 **기다리는 세션**이 남기므로, 그 세션의 값이 LOG를 남기는 수준이어야 합니다.
-- `lab`에만 적용되며 다른 DB는 여전히 `fatal`입니다. 영구적으로 바꾸려면 docker-compose.yml의 db 서비스 `command:`에서 옵션을 고치고 재시작합니다.
+- `log_min_messages` is applied per session. The **waiting session** writes `still waiting`, so that session's value must be low enough to keep LOG messages.
+- This applies only to `lab`; other databases are still `fatal`. To change it permanently, edit the option in the db service's `command:` in docker-compose.yml and restart.
 
-**⑤ 확인**
+**⑤ Verify**
 
-A, B를 새로 접속해 1번 행 락 대기를 재현하고 2초쯤 기다린 뒤:
+Reconnect A and B, reproduce the row lock wait from step 1, wait about 2 seconds, then:
 
 ```bash
 docker logs supabase-db 2>&1 | grep -i "waiting"
@@ -831,17 +831,17 @@ docker logs supabase-db 2>&1 | grep -i "waiting"
 [local] 2026-12-12 04:42:01.552 UTC [633037] postgres@lab LOG:  process 633037 still waiting for ShareLock on transaction 126167 after 1000.220 ms
 ```
 
-- `pg_locks`의 `transactionid` `ShareLock` `granted = f` 줄이 로그에 남은 것입니다.
-- `-A 2`를 붙이면 다음 DETAIL 줄의 블로커 pid와 대기열(`Process holding the lock`, `Wait queue`)도 보입니다.
-- 대기가 풀리면 `acquired ShareLock on transaction ... after ... ms` 줄로 총 대기 시간이 남습니다.
+- This is the `transactionid` `ShareLock` `granted = f` entry from `pg_locks`, recorded in the log.
+- Adding `-A 2` also shows the following DETAIL line with the blocker pid and wait queue (`Process holding the lock`, `Wait queue`).
+- When the wait ends, an `acquired ShareLock on transaction ... after ... ms` line records the total wait time.
 
-> **운영 권고**
-> - Supabase 셀프호스팅의 `log_min_messages = fatal`은 락 대기, 데드락 같은 중요한 신호를 놓치게 합니다. `warning`으로 바꾸는 것을 권장합니다.
-> - 컨테이너를 다시 만들면 `docker logs`도 사라집니다. `logging_collector = on`과 `log_directory`를 마운트된 볼륨 경로로 지정해 파일로 남기고, 로그 회전도 설정합니다. (`logging_collector` 변경은 재시작 필요)
+> **Production recommendations**
+> - Self-hosted Supabase's `log_min_messages = fatal` hides important signals such as lock waits and deadlocks. Changing it to `warning` is recommended.
+> - Recreating the container also discards `docker logs`. Set `logging_collector = on` and point `log_directory` at a mounted volume so logs are kept as files, and configure log rotation. (Changing `logging_collector` requires a restart.)
 
 ---
 
-## 10. 정리
+## 10. Cleanup
 
 ```sql
 SELECT pid, application_name, state FROM pg_stat_activity
@@ -864,29 +864,29 @@ Indexes:
     "idx_orders_customer_id" btree (customer_id)
 ```
 
-실습에서 만든 컬럼과 인덱스를 지웁니다.
+Remove the column and index created during the lab.
 
 ```sql
 ALTER TABLE orders DROP COLUMN note;
 DROP INDEX idx_orders_created_at;
 ```
 
-- `ALTER DATABASE lab SET log_min_messages = 'warning'`은 다음 시나리오를 위해 유지합니다.
+- Keep `ALTER DATABASE lab SET log_min_messages = 'warning'` for the next scenarios.
 
 ---
 
-## 핵심 요약
+## Key Takeaways
 
-| 상황 | 확인 방법 | 해결 |
+| Situation | How to detect | Fix |
 |---|---|---|
-| 행 락 대기 | `wait_event = transactionid`, `blocked_by`, `transactionid ShareLock granted = f` | 블로커 COMMIT/ROLLBACK, 또는 `pg_terminate_backend` |
-| 대기 문장만 취소 | — | `pg_cancel_backend` (idle 블로커에는 효과 없음) |
-| 무한 대기 방지 | `ERROR: ... lock timeout` | `lock_timeout` (0은 무한 대기), `NOWAIT` |
-| 작업 큐 경합 | — | `FOR UPDATE SKIP LOCKED` |
-| 데드락 | `ERROR: deadlock detected`, `pg_stat_database.deadlocks` | 잠그는 순서 통일 |
-| DDL 락 대기열 | `locktype = relation`, `AccessExclusiveLock granted = f` 뒤로 쌓인 세션 | DDL 전 `lock_timeout`, 긴 트랜잭션 먼저 정리 |
-| 인덱스 생성 중 쓰기 차단 | `ShareLock` vs `RowExclusiveLock granted = f` | `CREATE INDEX CONCURRENTLY` |
-| 방치된 트랜잭션 | `state = idle in transaction` | `idle_in_transaction_session_timeout` |
-| 지나간 락 문제 | 서버 로그 `still waiting`, `deadlock detected` | `log_lock_waits = on`, `log_min_messages`가 LOG를 남기는지 확인 |
+| Row lock wait | `wait_event = transactionid`, `blocked_by`, `transactionid ShareLock granted = f` | Blocker COMMIT/ROLLBACK, or `pg_terminate_backend` |
+| Cancel only the waiting statement | — | `pg_cancel_backend` (no effect on idle blockers) |
+| Avoid waiting forever | `ERROR: ... lock timeout` | `lock_timeout` (0 means wait forever), `NOWAIT` |
+| Work queue contention | — | `FOR UPDATE SKIP LOCKED` |
+| Deadlock | `ERROR: deadlock detected`, `pg_stat_database.deadlocks` | Lock rows in a consistent order |
+| DDL lock queue | `locktype = relation`, sessions piled up behind `AccessExclusiveLock granted = f` | `lock_timeout` before DDL; clear long transactions first |
+| Writes blocked during index build | `ShareLock` vs `RowExclusiveLock granted = f` | `CREATE INDEX CONCURRENTLY` |
+| Abandoned transactions | `state = idle in transaction` | `idle_in_transaction_session_timeout` |
+| Past lock problems | Server log `still waiting`, `deadlock detected` | `log_lock_waits = on`, and confirm `log_min_messages` keeps LOG messages |
 
-다음 시나리오 4에서는 백업, 복구, WAL을 다룹니다.
+Scenario 4 covers backup, restore, and WAL.

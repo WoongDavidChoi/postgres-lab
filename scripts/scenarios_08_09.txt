@@ -1,0 +1,127 @@
+## 8. 논리 백업
+
+### 8-1. 테이블 하나를 덤프하기
+source /root/pg-handson/resume.sh
+X mkdir -p /var/lib/postgresql/backup
+X chown postgres:postgres /var/lib/postgresql/backup
+time X pg_dump -U supabase_admin -d lab -t orders -Fc -f /var/lib/postgresql/backup/orders.dump
+X ls -lh /var/lib/postgresql/backup/orders.dump
+P -c "SELECT pg_size_pretty(pg_table_size('orders')) AS table_size, pg_size_pretty(pg_indexes_size('orders')) AS index_size"
+
+### 8-2. 덤프 안의 목차 보기
+X pg_restore -l /var/lib/postgresql/backup/orders.dump
+
+### 8-3. 다른 DB에 복원하기
+A -d postgres -c "CREATE DATABASE lab_restore OWNER postgres"
+time X pg_restore -U supabase_admin -d lab_restore -j 2 /var/lib/postgresql/backup/orders.dump
+A -d lab_restore -c "SELECT count(*), sum(amount) FROM orders" -c '\d orders'
+P -c "SELECT count(*), sum(amount) FROM orders"
+
+### 8-4. 구조만 SQL로 보기
+X pg_dump -U supabase_admin -d lab -t orders --schema-only | grep -vE '^(--|SET |SELECT pg_catalog|$)'
+
+### 8-5. pg_dump에 들어가지 않는 것
+X pg_restore -f - /var/lib/postgresql/backup/orders.dump | grep -cE 'CREATE ROLE|GRANT' || true
+X pg_dumpall -U supabase_admin --globals-only 2>/dev/null | grep -E '^CREATE ROLE' | head -5
+A -d postgres -c "DROP DATABASE lab_restore"
+
+## 9. PITR (시점 복구)
+
+### 9-1. WAL과 아카이브 설정 확인
+A <<'SQL'
+SELECT name, setting, context FROM pg_settings WHERE name IN ('wal_level','archive_mode','archive_command','wal_segment_size') ORDER BY 1;
+SELECT pg_current_wal_lsn(), pg_walfile_name(pg_current_wal_lsn());
+SQL
+
+### 9-2. WAL 아카이빙 켜기
+X sh -c 'mkdir -p /var/lib/postgresql/wal_archive && chown postgres:postgres /var/lib/postgresql/wal_archive && chmod 700 /var/lib/postgresql/wal_archive'
+A -c "ALTER SYSTEM SET archive_mode = on" \
+  -c "ALTER SYSTEM SET archive_command = 'test ! -f /var/lib/postgresql/wal_archive/%f && cp %p /var/lib/postgresql/wal_archive/%f'" \
+  -c "SELECT pg_reload_conf()" -c "SELECT pg_stat_reset_shared('archiver')"
+sleep 1
+A -c "SELECT name, setting, pending_restart FROM pg_settings WHERE name IN ('archive_mode','archive_command')"
+
+### 9-3. 재시작해서 적용하기
+docker restart supabase-db
+wait_ready
+A -c "SHOW archive_mode" -c "SELECT pg_switch_wal()"
+sleep 3
+A -c "SELECT archived_count, last_archived_wal, failed_count FROM pg_stat_archiver"
+X ls /var/lib/postgresql/wal_archive
+
+### 9-4. 베이스 백업 받기
+docker exec -u postgres supabase-db pg_basebackup -U supabase_admin -D /var/lib/postgresql/backup/base_01 -Fp -X stream -c fast -v 2>&1
+X cat /var/lib/postgresql/backup/base_01/backup_label
+docker exec -u postgres supabase-db pg_verifybackup /var/lib/postgresql/backup/base_01
+X du -sh /var/lib/postgresql/backup/base_01
+
+### 9-5. 사고 내기
+P <<'SQL'
+CREATE TABLE pitr_log (id serial PRIMARY KEY, note text, at timestamptz DEFAULT clock_timestamp());
+INSERT INTO pitr_log (note) VALUES ('1. after the base backup');
+SELECT count(*) AS before_count FROM orders;
+SQL
+sleep 2
+T=$(P -Atc "SELECT clock_timestamp()")
+echo "target time T = $T"
+sleep 2
+P <<'SQL'
+\timing on
+DELETE FROM orders WHERE created_at < '2026-06-01';
+INSERT INTO pitr_log (note) VALUES ('2. after the accident');
+SELECT count(*) AS after_count FROM orders;
+SQL
+A -c "SELECT pg_switch_wal()"
+sleep 3
+A -c "SELECT archived_count, last_archived_wal, failed_count FROM pg_stat_archiver"
+
+### 9-6. 복구용 디렉터리 준비
+R=/var/lib/postgresql/pitr_restore
+X cp -a /var/lib/postgresql/backup/base_01 $R
+X sh -c "cat > $R/postgresql.conf" <<'EOF'
+port = 5433
+listen_addresses = ''
+unix_socket_directories = '/tmp'
+EOF
+X sh -c "echo 'local all all trust' > $R/pg_hba.conf"
+X sh -c "cat >> $R/postgresql.auto.conf" <<EOF
+# --- PITR restore settings ---
+archive_mode = 'off'
+restore_command = 'cp /var/lib/postgresql/wal_archive/%f %p'
+recovery_target_time = '$T'
+recovery_target_action = 'promote'
+EOF
+X sh -c "touch $R/recovery.signal && chown -R postgres:postgres $R && chmod 700 $R"
+X cat $R/postgresql.auto.conf
+
+### 9-7. 복구 인스턴스 시작
+docker exec -u postgres supabase-db pg_ctl -D $R -l /var/lib/postgresql/pitr_restore.log -w start
+R5() { X psql -X -h /tmp -p 5433 -U supabase_admin -d lab -P pager=off "$@"; }
+for i in $(seq 60); do [[ $(R5 -Atc "SELECT pg_is_in_recovery()" 2>/dev/null) == f ]] && break; sleep 1; done
+X cat /var/lib/postgresql/pitr_restore.log
+
+### 9-8. 복구 결과 비교
+echo '--- restored instance (port 5433)'
+R5 -c "SELECT count(*) FROM orders" -c "SELECT id, note FROM pitr_log" -c "SELECT timeline_id FROM pg_control_checkpoint()"
+echo '--- main instance (port 5432)'
+P -c "SELECT count(*) FROM orders" -c "SELECT id, note FROM pitr_log"
+
+### 9-9. 지워진 행만 메인으로 가져오기
+R5 -c "CREATE TABLE orders_recovered AS SELECT * FROM orders WHERE created_at < '2026-06-01'"
+X sh -c "pg_dump -h /tmp -p 5433 -U supabase_admin -d lab -t orders_recovered | psql -X -q -U supabase_admin -d lab"
+A <<'SQL'
+BEGIN;
+INSERT INTO orders OVERRIDING SYSTEM VALUE
+SELECT r.* FROM orders_recovered r
+WHERE NOT EXISTS (SELECT 1 FROM orders o WHERE o.order_id = r.order_id);
+SELECT count(*) FROM orders;
+COMMIT;
+DROP TABLE orders_recovered;
+ANALYZE orders;
+SQL
+
+### 9-10. 복구 인스턴스 정리
+docker exec -u postgres supabase-db pg_ctl -D $R stop
+X rm -rf $R /var/lib/postgresql/pitr_restore.log
+P -c "DROP TABLE pitr_log"
+X du -sh /var/lib/postgresql/backup /var/lib/postgresql/wal_archive

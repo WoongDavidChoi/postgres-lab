@@ -1,0 +1,211 @@
+## 10. 스트리밍 복제 구성
+
+### 10-1. 복제 관련 설정 확인
+source /root/pg-handson/resume.sh
+A -c "SELECT name, setting, source, sourcefile FROM pg_settings WHERE name IN ('wal_level','max_wal_senders','max_replication_slots','hot_standby','wal_log_hints','max_slot_wal_keep_size') ORDER BY 1"
+X grep -n 'hot_standby' /etc/postgresql-custom/wal-g.conf
+
+### 10-2. hot_standby와 wal_log_hints 켜기
+A -c "ALTER SYSTEM SET hot_standby = on" -c "ALTER SYSTEM SET wal_log_hints = on"
+docker restart supabase-db
+wait_ready
+A -c "SHOW hot_standby" -c "SHOW wal_log_hints"
+
+### 10-3. 복제 전용 롤과 접속 허용
+P -c "CREATE ROLE replicator WITH REPLICATION LOGIN PASSWORD '$PW'"
+X sh -c 'echo "host replication replicator 0.0.0.0/0 scram-sha-256" >> /etc/postgresql/pg_hba.conf'
+A -c "SELECT pg_reload_conf()" -c "SELECT line_number, type, database, user_name, address, auth_method FROM pg_hba_file_rules WHERE 'replication' = ANY(database)"
+
+### 10-4. 복제 슬롯과 Docker 네트워크
+A -c "SELECT pg_create_physical_replication_slot('standby1', true)" -c "SELECT slot_name, slot_type, active, restart_lsn, wal_status FROM pg_replication_slots"
+docker network create pglab
+docker network connect --alias pg-primary pglab supabase-db
+docker network inspect pglab -f '{{range .Containers}}{{.Name}} {{.IPv4Address}}{{println}}{{end}}'
+
+### 10-5. pg_basebackup으로 standby 데이터 만들기
+docker volume create pg-standby-data
+docker run --rm --network pglab -v pg-standby-data:/var/lib/postgresql/data -e PGPASSWORD=$PW --entrypoint bash $IMAGE -c "
+  pg_basebackup -h pg-primary -U replicator -D /var/lib/postgresql/data -X stream -S standby1 -R -c fast -v &&
+  chown -R postgres:postgres /var/lib/postgresql/data && chmod 700 /var/lib/postgresql/data &&
+  ls -l /var/lib/postgresql/data/standby.signal && grep primary_ /var/lib/postgresql/data/postgresql.auto.conf" 2>&1
+
+### 10-6. standby 컨테이너 시작
+docker cp supabase-db:/etc/postgresql-custom /root/pg-handson/standby-custom
+ls -ln /root/pg-handson/standby-custom | grep pgsodium
+chown -R 100:101 /root/pg-handson/standby-custom
+docker run -d --name pg-standby --network pglab \
+  -v pg-standby-data:/var/lib/postgresql/data \
+  -v /root/pg-handson/standby-custom:/etc/postgresql-custom \
+  -e POSTGRES_PASSWORD=unused $IMAGE
+wait_ready pg-standby
+docker logs pg-standby 2>&1 | grep -E 'LOG|FATAL' | grep -v 'Peer authentication' | tail -8
+
+### 10-7. 복제 상태 확인
+S -d postgres -c "ALTER SYSTEM SET primary_conninfo = 'host=pg-primary port=5432 user=replicator password=$PW application_name=standby1'" -c "SELECT pg_reload_conf()"
+sleep 2
+A -c "SELECT application_name, client_addr, state, sync_state FROM pg_stat_replication" -c "SELECT slot_name, active, wal_status FROM pg_replication_slots"
+S -c "SELECT pg_is_in_recovery()" -c "SELECT status, sender_host, slot_name FROM pg_stat_wal_receiver"
+
+### 10-8. primary에 쓰고 standby에서 읽기
+P -c "CREATE TABLE repl_check (id serial PRIMARY KEY, note text, at timestamptz DEFAULT now())" -c "INSERT INTO repl_check (note) VALUES ('first row')"
+sleep 1
+S -c "SELECT id, note FROM repl_check"
+S -c "INSERT INTO repl_check (note) VALUES ('from standby')"
+
+## 11. 복제 운영
+
+### 11-1. 쓰기 부하 중 복제 지연 보기
+X sh -c 'cat > /tmp/upd.sql' <<'EOF'
+\set id random(1, 2000000)
+UPDATE orders SET amount = amount WHERE order_id = :id;
+EOF
+X pgbench -n -U postgres -d lab -f /tmp/upd.sql -c 4 -T 10 > /tmp/pglab_bench.log 2>&1 &
+for i in 1 2 3; do
+  sleep 3
+  A -c "SELECT application_name, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), replay_lsn)) AS replay_gap, write_lag, flush_lag, replay_lag FROM pg_stat_replication"
+done
+wait
+grep -E 'transactions actually|tps' /tmp/pglab_bench.log
+
+### 11-2. standby 재생을 멈추면
+S -c "SELECT pg_wal_replay_pause()"
+P -c "INSERT INTO repl_check (note) VALUES ('while paused')"
+sleep 2
+S -c "SELECT pg_get_wal_replay_pause_state()" -c "SELECT id, note FROM repl_check ORDER BY id"
+A -c "SELECT pg_wal_lsn_diff(sent_lsn, replay_lsn) AS replay_bytes_behind FROM pg_stat_replication"
+S -c "SELECT pg_wal_replay_resume()"
+sleep 1
+S -c "SELECT id, note FROM repl_check ORDER BY id"
+
+### 11-3. standby가 멈추면 슬롯이 WAL을 붙잡는다
+docker stop pg-standby
+P -c "UPDATE orders SET amount = amount WHERE order_id <= 300000"
+A -c "SELECT slot_name, active, wal_status, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retained, pg_size_pretty(safe_wal_size) AS safe_wal_size FROM pg_replication_slots"
+docker start pg-standby
+wait_ready pg-standby
+sleep 3
+A -c "SELECT slot_name, active, wal_status, pg_size_pretty(pg_wal_lsn_diff(pg_current_wal_lsn(), restart_lsn)) AS retained, pg_size_pretty(safe_wal_size) AS safe_wal_size FROM pg_replication_slots"
+
+### 11-4. standby 쿼리가 취소되는 충돌
+S -c "SHOW max_standby_streaming_delay" -c "SHOW hot_standby_feedback"
+bg D pg-standby <<'SQL'
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT count(*) FROM orders;
+\! sleep 40
+SELECT count(*) FROM orders;
+COMMIT;
+SQL
+sleep 2
+P -c "UPDATE orders SET amount = amount WHERE order_id <= 100000" -c "VACUUM orders"
+wait
+cat /tmp/pglab_D.log
+S -c "SELECT datname, confl_snapshot FROM pg_stat_database_conflicts WHERE datname = 'lab'"
+
+### 11-5. hot_standby_feedback으로 막기
+S -d postgres -c "ALTER SYSTEM SET hot_standby_feedback = on" -c "SELECT pg_reload_conf()"
+bg D pg-standby <<'SQL'
+BEGIN ISOLATION LEVEL REPEATABLE READ;
+SELECT count(*) FROM orders;
+\! sleep 10
+SELECT count(*) FROM orders;
+COMMIT;
+SQL
+sleep 2
+P -c "UPDATE orders SET amount = amount WHERE order_id <= 100000"
+A -c "SELECT application_name, backend_xmin FROM pg_stat_replication"
+P -c "VACUUM (VERBOSE) orders" 2>&1 | grep -E 'tuples:|removable cutoff' | head -2
+wait
+cat /tmp/pglab_D.log
+
+### 11-6. 동기 복제 켜기
+A -c "ALTER SYSTEM SET synchronous_standby_names = 'standby1'" -c "SELECT pg_reload_conf()"
+sleep 1
+A -c "SELECT application_name, sync_state FROM pg_stat_replication"
+P <<'SQL'
+\timing on
+INSERT INTO repl_check (note) VALUES ('sync commit');
+SQL
+
+### 11-7. 동기 standby가 멈추면 커밋이 기다린다
+docker stop pg-standby
+bg C <<'SQL'
+INSERT INTO repl_check (note) VALUES ('waiting for standby');
+SQL
+sleep 3
+mon
+P -c "SELECT id, note FROM repl_check ORDER BY id"
+P -c "SELECT application_name, pg_cancel_backend(pid) FROM pg_stat_activity WHERE application_name = 'C'"
+wait
+cat /tmp/pglab_C.log
+P -c "SELECT id, note FROM repl_check ORDER BY id"
+
+### 11-8. 비동기로 되돌리기
+A -c "ALTER SYSTEM RESET synchronous_standby_names" -c "SELECT pg_reload_conf()"
+docker start pg-standby
+wait_ready pg-standby
+sleep 2
+A -c "SELECT application_name, state, sync_state FROM pg_stat_replication"
+S -c "SELECT id, note FROM repl_check ORDER BY id"
+
+## 12. 페일오버와 스위치백
+
+### 12-1. 쓰기 가능한 서버를 찾아가는 접속 문자열
+mh() { docker exec -e PGPASSWORD=$PW pg-standby psql -X "host=pg-primary,pg-standby port=5432 dbname=postgres user=replicator target_session_attrs=read-write connect_timeout=3" -Atc "SELECT inet_server_addr(), pg_is_in_recovery()"; }
+mh
+docker network inspect pglab -f '{{range .Containers}}{{.Name}} {{.IPv4Address}}{{println}}{{end}}'
+
+### 12-2. 장애 전 기록
+P -c "INSERT INTO repl_check (note) VALUES ('before failover')" -c "SELECT pg_current_wal_lsn(), pg_walfile_name(pg_current_wal_lsn())"
+sleep 1
+S -c "SELECT pg_last_wal_replay_lsn()" -c "SELECT id, note FROM repl_check ORDER BY id"
+
+### 12-3. primary 장애 흉내
+docker stop -t 60 supabase-db
+S -d postgres -c "SELECT pg_is_in_recovery()" -c "SELECT status, sender_host FROM pg_stat_wal_receiver"
+mh
+
+### 12-4. standby 승격
+S -d postgres -c "SELECT pg_promote()" -c "SELECT pg_is_in_recovery()" -c "SELECT pg_walfile_name(pg_current_wal_lsn())"
+docker exec pg-standby sh -c 'cd /var/lib/postgresql/data/pg_wal && ls *.history && cat $(ls *.history | tail -1)'
+
+### 12-5. 새 primary에 쓰기
+S -c "INSERT INTO repl_check (note) VALUES ('after failover')" -c "SELECT id, note FROM repl_check ORDER BY id"
+mh
+
+### 12-6. 옛 primary를 standby로 준비
+docker exec pg-standby sh -c 'echo "host replication replicator 0.0.0.0/0 scram-sha-256" >> /etc/postgresql/pg_hba.conf'
+S -d postgres -c "SELECT pg_reload_conf()" -c "SELECT pg_create_physical_replication_slot('node1', true)"
+docker run --rm --user postgres --volumes-from supabase-db --entrypoint bash $IMAGE -c "
+  cd /var/lib/postgresql/data && touch standby.signal &&
+  echo \"primary_conninfo = 'host=pg-standby port=5432 user=replicator password=$PW application_name=node1'\" >> postgresql.auto.conf &&
+  echo \"primary_slot_name = 'node1'\" >> postgresql.auto.conf &&
+  ls -l standby.signal && tail -3 postgresql.auto.conf"
+
+### 12-7. 옛 primary를 standby로 시작
+docker start supabase-db
+wait_ready
+A -d postgres -c "SELECT pg_is_in_recovery()" -c "SELECT status, sender_host, received_tli FROM pg_stat_wal_receiver"
+S -d postgres -c "SELECT application_name, client_addr, state FROM pg_stat_replication"
+A -c "SELECT id, note FROM repl_check ORDER BY id"
+
+### 12-8. 스위치백: 원래 컨테이너를 다시 primary로
+docker stop -t 60 pg-standby
+A -d postgres -c "SELECT pg_promote()" -c "SELECT pg_is_in_recovery()" -c "SELECT pg_walfile_name(pg_current_wal_lsn())"
+A -d postgres -c "ALTER SYSTEM RESET primary_conninfo" -c "ALTER SYSTEM RESET primary_slot_name" -c "SELECT pg_reload_conf()" \
+  -c "SELECT pg_drop_replication_slot('standby1')" -c "SELECT pg_create_physical_replication_slot('standby1', true)"
+P -c "INSERT INTO repl_check (note) VALUES ('after switchback')"
+
+### 12-9. pg-standby를 다시 standby로
+docker run --rm --user postgres -v pg-standby-data:/var/lib/postgresql/data --entrypoint bash $IMAGE -c "
+  touch /var/lib/postgresql/data/standby.signal &&
+  grep -E 'primary_(conninfo|slot_name)|hot_standby_feedback' /var/lib/postgresql/data/postgresql.auto.conf"
+docker start pg-standby
+wait_ready pg-standby
+sleep 2
+S -d postgres -c "SELECT pg_is_in_recovery()" -c "SELECT status, sender_host, slot_name, received_tli FROM pg_stat_wal_receiver"
+S -d postgres -c "SELECT pg_drop_replication_slot('node1')" -c "SELECT slot_name FROM pg_replication_slots"
+
+### 12-10. 최종 확인
+A -c "SELECT application_name, state, sync_state FROM pg_stat_replication" -c "SELECT slot_name, active FROM pg_replication_slots"
+S -c "SELECT id, note FROM repl_check ORDER BY id"
+cd /root/supabase/docker && docker compose ps --format 'table {{.Service}}\t{{.Status}}'
